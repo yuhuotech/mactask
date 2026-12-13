@@ -1,0 +1,116 @@
+import AppKit
+import Testing
+
+@testable import MacTask
+
+struct MonitorTests {
+    private func row(_ pid: Int32, _ cpu: Double?, _ memory: UInt64?, start: Int64 = 1) -> ProcessRow {
+        ProcessRow(id: ProcessID(pid: pid, start: start), name: "App \(pid)", cpu: cpu, memory: memory)
+    }
+
+    @Test func cpuUsesRealElapsedTimeAndAllowsMultipleCores() {
+        #expect(ProcessRow.percent(current: 350, previous: 50, elapsed: 150) == 200)
+        #expect(ProcessRow.percent(current: 25, previous: nil, elapsed: 1) == nil)
+        #expect(ProcessRow.percent(current: 25, previous: 26, elapsed: 1) == nil)
+        #expect(ProcessRow.percent(current: 25, previous: 25, elapsed: 0) == nil)
+    }
+
+    @Test func machineLoadHandlesWrappingCounters() {
+        let start = CPUTicks(user: UInt32.max, system: 100, idle: 50, nice: 5)
+        let end = CPUTicks(user: 0, system: 101, idle: 56, nice: 5)
+        #expect(end.percent(since: start) == 25)
+        #expect(start.percent(since: start) == nil)
+    }
+
+    @Test func sortAndSearch() {
+        let rows = [row(42, nil, nil), row(3, 7, 600), row(2, 7, 100), row(15, 10, 550)]
+        let snapshot = Snapshot(rows: rows.sorted(by: ProcessOrder().precedes))
+        #expect(snapshot.rows.map(\.id.pid) == [15, 2, 3, 42])
+        #expect(snapshot.top.map(\.id.pid) == [15, 2, 3])
+        #expect(snapshot.filtered(query: "  aPP 1 ", order: .init()).map(\.id.pid) == [15])
+        #expect(snapshot.filtered(query: "42", order: .init()).map(\.id.pid) == [42])
+        #expect(snapshot.filtered(query: "", order: .init(column: .memory)).map(\.id.pid) == [3, 15, 2, 42])
+        #expect(snapshot.filtered(query: "", order: .init(ascending: true)).map(\.id.pid) == [2, 3, 15, 42])
+    }
+
+    @MainActor @Test func selectionSurvivesSortingButNotPIDReuse() {
+        let monitor = Monitor()
+        let first = row(5, 100, 123)
+        monitor.apply(Snapshot(rows: [first]))
+        monitor.query = "unrelated"
+        monitor.locate(first)
+        #expect(monitor.query.isEmpty)
+        #expect(monitor.selection == first.id)
+        monitor.apply(Snapshot(rows: [row(7, 110, 150), first]))
+        #expect(monitor.selection == first.id)
+        monitor.apply(Snapshot(rows: [row(5, 0, 100, start: 2)]))
+        #expect(monitor.selection == nil)
+        #expect(monitor.notice == "所选进程已退出")
+        monitor.locate(first)
+        #expect(monitor.reveal == nil)
+        #expect(monitor.notice == "该进程已退出")
+    }
+
+    @MainActor @Test func limitsHistoryAndClearsGaps() {
+        let monitor = Monitor()
+        let now = Date()
+        for i in 0...65 {
+            monitor.apply(Snapshot(timestamp: now.addingTimeInterval(Double(i)), cpu: 50))
+        }
+        #expect(monitor.history.count == 61)
+        monitor.apply(Snapshot(timestamp: now.addingTimeInterval(80), cpu: 10))
+        #expect(monitor.history.map(\.value) == [10])
+    }
+
+    @Test func liveSamplerReadsCurrentProcessAndResets() async throws {
+        let sampler = SystemSampler()
+        let first = await sampler.sample(reset: true)
+        #expect(first.cpu == nil)
+        #expect(first.top.isEmpty)
+        #expect(first.processError == nil)
+        #expect(first.memory?.total == ProcessInfo.processInfo.physicalMemory)
+        #expect(try #require(first.disk).total > 0)
+        let initial = try #require(first.rows.first { $0.id.pid == getpid() })
+        #expect(try #require(initial.memory) > 0)
+        try await Task.sleep(for: .milliseconds(300))
+        let next = await sampler.sample(reset: false)
+        let load = try #require(next.cpu)
+        #expect((0...100).contains(load))
+        #expect(next.rows.first { $0.id == initial.id }?.cpu != nil)
+        #expect(next.top.count == 5)
+        #expect(next.top.map(\.id) == next.rows.prefix(5).map(\.id))
+        #expect(next.rows.map(\.id) == next.rows.sorted(by: ProcessOrder().precedes).map(\.id))
+        let resumed = await sampler.sample(reset: true)
+        #expect(resumed.top.isEmpty)
+        #expect(resumed.cpu == nil)
+    }
+
+    @MainActor @Test func sharedPollingStopsAndRestarts() async throws {
+        let monitor = Monitor()
+        monitor.setVisible(.main, true)
+        defer {
+            monitor.setVisible(.main, false)
+            monitor.setVisible(.panel, false)
+        }
+        try await Task.sleep(for: .milliseconds(1400))
+        let sampled = try #require(monitor.snapshot.timestamp)
+        #expect(monitor.snapshot.cpu != nil)
+        monitor.setVisible(.panel, true)
+        monitor.setVisible(.main, false)
+        #expect(monitor.snapshot.timestamp == sampled)
+        try await Task.sleep(for: .seconds(2))
+        let updated = try #require(monitor.snapshot.timestamp)
+        #expect(updated > sampled)
+        monitor.setVisible(.panel, false)
+        try await Task.sleep(for: .milliseconds(2200))
+        #expect(monitor.snapshot.timestamp == updated)
+        monitor.setVisible(.main, true)
+        #expect(monitor.snapshot.timestamp == nil)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(monitor.snapshot.timestamp != nil)
+        #expect(monitor.snapshot.cpu == nil)
+        monitor.setSleeping(true)
+        monitor.setSleeping(false)
+        #expect(monitor.snapshot.timestamp == nil)
+    }
+}
