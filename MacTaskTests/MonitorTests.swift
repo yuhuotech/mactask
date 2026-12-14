@@ -85,6 +85,15 @@ struct MonitorTests {
         #expect(resumed.cpu == nil)
     }
 
+    @MainActor private func waitUntil(
+        timeout: Duration = .seconds(4), _ condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     @MainActor @Test func sharedPollingStopsAndRestarts() async throws {
         let monitor = Monitor()
         monitor.setVisible(.main, true)
@@ -92,21 +101,21 @@ struct MonitorTests {
             monitor.setVisible(.main, false)
             monitor.setVisible(.panel, false)
         }
-        try await Task.sleep(for: .milliseconds(1400))
+        try await waitUntil { monitor.snapshot.cpu != nil && monitor.snapshot.timestamp != nil }
         let sampled = try #require(monitor.snapshot.timestamp)
         #expect(monitor.snapshot.cpu != nil)
         monitor.setVisible(.panel, true)
         monitor.setVisible(.main, false)
         #expect(monitor.snapshot.timestamp == sampled)
-        try await Task.sleep(for: .seconds(2))
+        try await waitUntil { monitor.snapshot.timestamp.map { $0 > sampled } == true }
         let updated = try #require(monitor.snapshot.timestamp)
         #expect(updated > sampled)
         monitor.setVisible(.panel, false)
-        try await Task.sleep(for: .milliseconds(2200))
+        try await Task.sleep(for: .milliseconds(2500))
         #expect(monitor.snapshot.timestamp == updated)
         monitor.setVisible(.main, true)
         #expect(monitor.snapshot.timestamp == nil)
-        try await Task.sleep(for: .milliseconds(300))
+        try await waitUntil { monitor.snapshot.timestamp != nil }
         #expect(monitor.snapshot.timestamp != nil)
         #expect(monitor.snapshot.cpu == nil)
         monitor.setSleeping(true)

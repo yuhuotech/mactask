@@ -114,7 +114,7 @@ final class Monitor: NSObject {
                 guard !Task.isCancelled else { return }
                 apply(next)
                 do {
-                    try await Task.sleep(for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 100 : 200))
+                    try await Task.sleep(for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 20 : 200))
                 } catch is CancellationError {
                     return
                 } catch {
