@@ -115,6 +115,7 @@ jobs:
             build/${{ steps.release.outputs.name }}.zip.sha256
             build/${{ steps.release.outputs.name }}.dmg
             build/${{ steps.release.outputs.name }}.dmg.sha256
+            build/latest.json
           if-no-files-found: error
           retention-days: 30
       - name: Upload notarization logs
@@ -168,5 +169,5 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" --clobber \
             "$RELEASE_NAME.zip" "$RELEASE_NAME.zip.sha256" \
-            "$RELEASE_NAME.dmg" "$RELEASE_NAME.dmg.sha256"
+            "$RELEASE_NAME.dmg" "$RELEASE_NAME.dmg.sha256" latest.json
           gh release edit "$RELEASE_TAG" --draft=false

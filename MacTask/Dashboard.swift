@@ -2,6 +2,8 @@ import SwiftUI
 
 struct Dashboard: View {
     @Bindable var monitor: Monitor
+    let updater: Updater
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var searching: Bool
 
     var body: some View {
@@ -61,6 +63,8 @@ struct Dashboard: View {
                     Text("更新于 \(time.formatted(date: .omitted, time: .standard))")
                         .monospacedDigit()
                 }
+                Text("·").foregroundStyle(.tertiary)
+                UpdateFooterControl(updater: updater)
             }
             .font(.caption).foregroundStyle(.secondary)
             .padding(.horizontal, 16).padding(.vertical, 9)
@@ -93,6 +97,9 @@ struct Dashboard: View {
         .background {
             Button("搜索进程") { searching = true }
                 .keyboardShortcut("f").opacity(0).accessibilityHidden(true)
+        }
+        .onAppear {
+            monitor.openMainWindow = { openWindow(id: "main") }
         }
     }
 }

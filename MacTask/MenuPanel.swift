@@ -2,12 +2,24 @@ import SwiftUI
 
 struct MenuPanel: View {
     let monitor: Monitor
-    @Environment(\.openWindow) private var openWindow
+    let updater: Updater
+    let onOpenMain: () -> Void
 
     var body: some View {
         let snapshot = monitor.snapshot
         VStack(alignment: .leading, spacing: 12) {
-            Text("MacTask").font(.headline)
+            HStack(alignment: .firstTextBaseline) {
+                Text("MacTask").font(.headline)
+                Text("v\(updater.currentVersion.description)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("检查更新") {
+                    Task { await updater.checkForUpdates(userInitiated: true) }
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .disabled(updater.state.isBusy)
+            }
             ForEach(Resource.allCases, id: \.self) { resource in
                 VStack(spacing: 6) {
                     HStack {
@@ -53,6 +65,7 @@ struct MenuPanel: View {
                 Text(snapshot.warnings.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            UpdateBanner(updater: updater)
             Divider()
             HStack {
                 Button("打开主窗口", action: showMain)
@@ -64,8 +77,6 @@ struct MenuPanel: View {
     }
 
     private func showMain() {
-        openWindow(id: "main")
-        NSApp.activate()
-        monitor.panelWindow?.orderOut(nil)
+        onOpenMain()
     }
 }

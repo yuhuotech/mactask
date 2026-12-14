@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -16,6 +17,7 @@ from typing import Callable, Mapping, Sequence
 EXPECTED_BUNDLE_ID = "com.yuhuo.mactask"
 DEFAULT_TEAM_ID = "3BH46GJY6D"
 APP_NAME = "MacTask"
+DEFAULT_REPO = "yuhuotech/mactask"
 SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 BUILD_NUMBER_RE = re.compile(r"[1-9]\d*")
 SHA1_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
@@ -390,3 +392,65 @@ def retry_command(
             result.check_returncode()
         sleeper(attempt * base_delay)
     raise ReleaseError(f"Command failed after {attempts} attempts: {command}")
+
+
+def sha256_file(path: Path) -> str:
+    """Compute lowercase hex SHA-256 digest of a file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_latest_manifest(
+    root: Path,
+    archive_path: Path,
+    *,
+    repo: str = DEFAULT_REPO,
+    tag: str | None = None,
+    published_at: datetime | None = None,
+) -> dict[str, object]:
+    """Build the latest.json manifest consumed by MacTask's in-app auto-updater."""
+    meta = load_release_metadata(root)
+    info = plistlib.loads((root / "scripts/Info.plist").read_bytes())
+    min_os = str(info.get("LSMinimumSystemVersion", "14.0"))
+    archive = archive_path.resolve()
+    if not archive.is_file():
+        raise ReleaseError(f"Missing release archive for manifest: {archive}")
+    release_tag = tag or f"v{meta.version}"
+    timestamp = (published_at or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "version": meta.version,
+        "build": meta.build,
+        "tag": release_tag,
+        "minimumSystemVersion": min_os,
+        "archive": {
+            "name": archive.name,
+            "url": f"https://github.com/{repo}/releases/download/{release_tag}/{archive.name}",
+            "sha256": sha256_file(archive),
+            "size": archive.stat().st_size,
+        },
+        "releaseURL": f"https://github.com/{repo}/releases/tag/{release_tag}",
+        "publishedAt": timestamp,
+    }
+
+
+def validate_latest_manifest(manifest: Mapping[str, object], meta: ReleaseMetadata, archive_path: Path) -> None:
+    """Verify latest.json matches release metadata and the built ZIP archive."""
+    if manifest.get("version") != meta.version:
+        raise ReleaseError(f"latest.json version mismatch: {manifest.get('version')!r} != {meta.version!r}")
+    if manifest.get("build") != meta.build:
+        raise ReleaseError(f"latest.json build mismatch: {manifest.get('build')!r} != {meta.build!r}")
+    archive = manifest.get("archive")
+    if not isinstance(archive, Mapping):
+        raise ReleaseError("latest.json missing archive object")
+    expected_name = f"{meta.release_name}.zip"
+    if archive.get("name") != expected_name:
+        raise ReleaseError(f"latest.json archive name mismatch: {archive.get('name')!r} != {expected_name!r}")
+    expected_sha = sha256_file(archive_path)
+    if archive.get("sha256") != expected_sha:
+        raise ReleaseError("latest.json sha256 does not match release ZIP")
+    if archive.get("size") != archive_path.stat().st_size:
+        raise ReleaseError("latest.json size does not match release ZIP")
+

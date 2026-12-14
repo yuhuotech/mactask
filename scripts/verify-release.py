@@ -4,12 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from release_lib import APP_NAME, ReleaseError, load_release_metadata, retry_command, verify_bundle
+from release_lib import (
+    APP_NAME,
+    ReleaseError,
+    load_release_metadata,
+    retry_command,
+    validate_latest_manifest,
+    verify_bundle,
+)
 
 
 def verify_app(app: Path) -> None:
@@ -25,6 +33,12 @@ def verify_release_artifacts(root: Path, build_dir: Path | None = None) -> None:
 
     for extension in ("zip", "dmg"):
         subprocess.run(["shasum", "-a", "256", "-c", f"{name}.{extension}.sha256"], cwd=build, check=True)
+
+    manifest_path = build / "latest.json"
+    if not manifest_path.is_file():
+        raise ReleaseError(f"Missing update manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    validate_latest_manifest(manifest, meta, build / f"{name}.zip")
 
     image = build / f"{name}.dmg"
     subprocess.run(["hdiutil", "verify", str(image)], check=True)

@@ -19,7 +19,9 @@ final class Monitor: NSObject {
     var selection: ProcessID?
     var reveal: ProcessID?
     var notice: String?
-    weak var panelWindow: NSWindow?
+    weak var mainWindow: NSWindow?
+    var openMainWindow: (() -> Void)?
+    var onStatusChange: ((StatusReading) -> Void)?
     private let sampler = SystemSampler()
     private var visible: Set<Surface> = []
     private var sleeping = false
@@ -53,11 +55,26 @@ final class Monitor: NSObject {
         if sleeping {
             statusPolling?.cancel()
             statusPolling = nil
-            status = StatusReading()
+            updateStatus(StatusReading())
         } else {
             startStatusPolling()
         }
         updatePolling()
+    }
+
+    func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let openMainWindow {
+            openMainWindow()
+        } else {
+            mainWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func updateStatus(_ reading: StatusReading) {
+        guard reading.displayKey != status.displayKey else { return }
+        status = reading
+        onStatusChange?(reading)
     }
 
     private func startStatusPolling() {
@@ -66,10 +83,10 @@ final class Monitor: NSObject {
             while !Task.isCancelled, self != nil {
                 let reading = await sampler.status(reset: first)
                 guard !Task.isCancelled else { return }
-                self?.status = reading
+                self?.updateStatus(reading)
                 first = false
                 do {
-                    try await Task.sleep(for: .seconds(1))
+                    try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100))
                 } catch is CancellationError {
                     return
                 } catch {
@@ -96,7 +113,7 @@ final class Monitor: NSObject {
                 guard !Task.isCancelled else { return }
                 apply(next)
                 do {
-                    try await Task.sleep(for: .seconds(first ? 1 : 2))
+                    try await Task.sleep(for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 100 : 200))
                 } catch is CancellationError {
                     return
                 } catch {
@@ -148,7 +165,7 @@ struct WindowObserver: NSViewRepresentable {
     func makeNSView(context: Context) -> View {
         let view = View()
         view.changed = { window, visible in
-            if surface == .panel { monitor.panelWindow = window }
+            if surface == .main, let window { monitor.mainWindow = window }
             monitor.setVisible(surface, visible)
         }
         return view

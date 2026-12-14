@@ -60,5 +60,7 @@ for extension in zip dmg; do
     (cd build && shasum -a 256 "$release_name.$extension" > "$release_name.$extension.sha256")
 done
 
+python3 scripts/generate-manifest.py "$archive" "$PWD/build/latest.json"
+
 python3 scripts/verify-release.py
-printf 'Release: %s\nRelease: %s\n' "$archive" "$disk_image"
+printf 'Release: %s\nRelease: %s\nManifest: %s\n' "$archive" "$disk_image" "$PWD/build/latest.json"

@@ -509,10 +509,58 @@ class CliEntrypointTests(unittest.TestCase):
 
     def test_verify_release_artifacts_end_to_end_logic(self) -> None:
         release_mod = load_script_module("verify_release_logic", "verify-release.py")
+        manifest_cli = load_script_module("generate_manifest_cli", "generate-manifest.py")
         with tempfile.TemporaryDirectory() as td:
             repo = make_fixture_repo(Path(td), version="0.2.0", build="1")
             build_dir = repo / "build"
             build_dir.mkdir()
+            zip_path = build_dir / "MacTask-universal-0.2.0.zip"
+            zip_path.write_bytes(b"zip-archive-bytes")
+            manifest_path = build_dir / "latest.json"
+
+            # Verify missing manifest fails first.
+            with mock.patch.object(release_mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                with self.assertRaisesRegex(release_lib.ReleaseError, "Missing update manifest"):
+                    release_mod.verify_release_artifacts(repo, build_dir=build_dir)
+
+            # Generate manifest via CLI and validate its fields.
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(
+                    manifest_cli.main(["--root", str(repo), "--tag", "v0.2.0", str(zip_path), str(manifest_path)]),
+                    0,
+                )
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest_data["version"], "0.2.0")
+            self.assertEqual(manifest_data["archive"]["name"], "MacTask-universal-0.2.0.zip")
+            self.assertEqual(manifest_data["archive"]["size"], len(b"zip-archive-bytes"))
+
+            # CLI error branch when archive is missing.
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                self.assertEqual(
+                    manifest_cli.main(["--root", str(repo), str(build_dir / "missing.zip"), str(manifest_path)]),
+                    1,
+                )
+            self.assertIn("Missing release archive", err.getvalue())
+
+            # Validation error branches for manifest mismatch.
+            meta = release_lib.load_release_metadata(repo)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "version mismatch"):
+                release_lib.validate_latest_manifest(dict(manifest_data, version="9.9.9"), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "build mismatch"):
+                release_lib.validate_latest_manifest(dict(manifest_data, build="99"), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "missing archive"):
+                release_lib.validate_latest_manifest(dict(manifest_data, archive="bad"), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "archive name mismatch"):
+                bad_arch = dict(manifest_data["archive"], name="wrong.zip")
+                release_lib.validate_latest_manifest(dict(manifest_data, archive=bad_arch), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "sha256"):
+                bad_arch = dict(manifest_data["archive"], sha256="0" * 64)
+                release_lib.validate_latest_manifest(dict(manifest_data, archive=bad_arch), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "size"):
+                bad_arch = dict(manifest_data["archive"], size=999999)
+                release_lib.validate_latest_manifest(dict(manifest_data, archive=bad_arch), meta, zip_path)
 
             def fake_run(cmd, **kwargs):
                 if cmd[:3] == ["ditto", "-x", "-k"]:

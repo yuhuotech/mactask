@@ -42,11 +42,49 @@ struct StatusTests {
         #expect(offline.speed(since: next) == NetworkSpeed(upload: 0, download: 0))
     }
 
+    @Test func linkNameParsesSockaddrDLAndRejectsInvalidBuffers() throws {
+        var bytes = [UInt8](
+            repeating: 0, count: MemoryLayout<if_msghdr2>.size + MemoryLayout<sockaddr_dl>.size + 8)
+        let sdlOffset = MemoryLayout<if_msghdr2>.size
+        var sdl = sockaddr_dl()
+        sdl.sdl_family = UInt8(AF_LINK)
+        sdl.sdl_nlen = 3
+        withUnsafeBytes(of: &sdl) { src in
+            for i in 0..<src.count { bytes[sdlOffset + i] = src[i] }
+        }
+        let dataOffset = sdlOffset + MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)!
+        for (i, ch) in "en0".utf8.enumerated() { bytes[dataOffset + i] = ch }
+
+        bytes.withUnsafeBytes { raw in
+            #expect(NetworkTraffic.linkName(in: raw, messageOffset: 0, messageLength: raw.count) == "en0")
+            #expect(NetworkTraffic.linkName(in: raw, messageOffset: 0, messageLength: sdlOffset + 2) == nil)
+        }
+
+        // Non-AF_LINK family must be rejected.
+        bytes[sdlOffset + MemoryLayout<sockaddr_dl>.offset(of: \.sdl_family)!] = UInt8(AF_INET)
+        bytes.withUnsafeBytes { raw in
+            #expect(NetworkTraffic.linkName(in: raw, messageOffset: 0, messageLength: raw.count) == nil)
+        }
+
+        // Real sampling should read valid counters without throwing.
+        let snapshot = try NetworkTraffic.read()
+        #expect(snapshot.time > 0)
+    }
+
+    @Test func displayKeyDeduplicatesUnchangedVisualState() {
+        let a = StatusReading(cpu: 12.1, speed: NetworkSpeed(upload: 1024, download: 2048))
+        let b = StatusReading(cpu: 12.4, speed: NetworkSpeed(upload: 1025, download: 2049))
+        let c = StatusReading(cpu: 12.6, speed: NetworkSpeed(upload: 1025, download: 2049))
+        #expect(a.displayKey == b.displayKey)
+        #expect(a.displayKey != c.displayKey)
+        #expect(a.accessibilityLabel.contains("12"))
+    }
+
     @MainActor @Test func imageIsDynamicAndFixedWidth() throws {
         let reading = StatusReading(cpu: 7, speed: NetworkSpeed(upload: 11674, download: 68200))
         let first = reading.menuImage()
         #expect(first.isTemplate)
-        #expect(first.size == NSSize(width: 87, height: 22))
+        #expect(first.size == StatusReading.menuImageSize)
         let full = StatusReading(cpu: 100, speed: NetworkSpeed(upload: 0, download: 0)).menuImage()
         #expect(full.size == first.size)
         let firstData = try #require(first.tiffRepresentation)

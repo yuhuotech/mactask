@@ -7,6 +7,7 @@ actor SystemSampler {
     private var previousTicks: CPUTicks?
     private var previousTime: UInt64?
     private var previousUsage: [ProcessID: UInt64] = [:]
+    private var processNames: [ProcessID: (comm: String, full: String)] = [:]
     private var disk: Capacity?
     private var lastDiskRead: Date?
 
@@ -33,6 +34,7 @@ actor SystemSampler {
             previousTicks = nil
             previousTime = nil
             previousUsage.removeAll(keepingCapacity: true)
+            processNames.removeAll(keepingCapacity: true)
         }
 
         var result = Snapshot()
@@ -130,6 +132,7 @@ actor SystemSampler {
         let time = mach_absolute_time()
         let elapsed = previousTime.map { time - $0 } ?? 0
         var usage = [ProcessID: UInt64](minimumCapacity: list.count)
+        var nextNames = [ProcessID: (comm: String, full: String)](minimumCapacity: list.count)
         var denied = 0
         var failed = 0
         var buffer = [CChar](repeating: 0, count: 256)
@@ -147,20 +150,26 @@ actor SystemSampler {
             let usageError = errno
             var cpu: Double?
             var memory: UInt64?
-            var name = withUnsafeBytes(of: &proc.p_comm) {
+            let comm = withUnsafeBytes(of: &proc.p_comm) {
                 String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
             }
+            var name = comm
             if status == 0 {
                 guard info.ri_proc_exit_abstime == 0 else { continue }
                 let total = info.ri_user_time + info.ri_system_time
                 usage[id] = total
                 cpu = ProcessRow.percent(current: total, previous: previousUsage[id], elapsed: elapsed)
                 memory = info.ri_phys_footprint
-                let length = proc_name(pid, &buffer, 256)
-                if length > 0 {
-                    name = String(
-                        decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                if let cached = processNames[id], cached.comm == comm {
+                    name = cached.full
+                } else {
+                    let length = proc_name(pid, &buffer, 256)
+                    if length > 0 {
+                        name = String(
+                            decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    }
                 }
+                nextNames[id] = (comm, name)
             } else {
                 switch usageError {
                 case ESRCH: continue
@@ -171,6 +180,7 @@ actor SystemSampler {
             result.rows.append(ProcessRow(id: id, name: name, cpu: cpu, memory: memory))
         }
         previousUsage = usage
+        processNames = nextNames
         previousTime = time
         result.rows.sort(by: ProcessOrder().precedes)
         if denied > 0 { result.warnings.append("\(denied) 个进程权限受限") }
