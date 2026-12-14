@@ -65,6 +65,10 @@ struct MenuPanel: View {
                 Text(snapshot.warnings.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let notice = monitor.notice {
+                Text(notice)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             UpdateBanner(updater: updater)
             Divider()
             HStack {

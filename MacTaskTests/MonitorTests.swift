@@ -144,9 +144,13 @@ struct MonitorTests {
         #expect(!monitor.isMainWindowOpen)
         #expect(events == [true, false])
 
-        // 重新打开主窗口恢复 Dock 图标。
-        monitor.mainWindowDidOpen(nil)
+        // 重新打开主窗口恢复 Dock 图标，并为主窗口附加 .moveToActiveSpace 以跨桌面跟随。
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled],
+            backing: .buffered, defer: true)
+        monitor.mainWindowDidOpen(window)
         #expect(monitor.isMainWindowOpen)
         #expect(events == [true, false, true])
+        #expect(window.collectionBehavior.contains(.moveToActiveSpace))
     }
 }

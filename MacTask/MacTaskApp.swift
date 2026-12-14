@@ -5,16 +5,18 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var monitor: Monitor?
     var updater: Updater?
+    var loginItem: LoginItemManager?
     private var statusBar: StatusBarController?
 
-    func attach(monitor: Monitor, updater: Updater) {
+    func attach(monitor: Monitor, updater: Updater, loginItem: LoginItemManager) {
         self.monitor = monitor
         self.updater = updater
+        self.loginItem = loginItem
         monitor.onDockVisibilityChange = { [weak self] showInDock in
             self?.setDockVisible(showInDock)
         }
         if statusBar == nil {
-            statusBar = StatusBarController(monitor: monitor, updater: updater)
+            statusBar = StatusBarController(monitor: monitor, updater: updater, loginItem: loginItem)
         }
         updater.startBackgroundChecks()
     }
@@ -42,8 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if let monitor, let updater, statusBar == nil {
-            statusBar = StatusBarController(monitor: monitor, updater: updater)
+        if let monitor, let updater, let loginItem, statusBar == nil {
+            statusBar = StatusBarController(monitor: monitor, updater: updater, loginItem: loginItem)
         }
     }
 
@@ -64,13 +66,14 @@ struct MacTaskApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var monitor = Monitor()
     @State private var updater = Updater()
+    @State private var loginItem = LoginItemManager()
 
     var body: some Scene {
         Window("MacTask", id: "main") {
             Dashboard(monitor: monitor, updater: updater)
                 .background(WindowObserver(surface: .main, monitor: monitor))
                 .onAppear {
-                    delegate.attach(monitor: monitor, updater: updater)
+                    delegate.attach(monitor: monitor, updater: updater, loginItem: loginItem)
                 }
         }
         .defaultSize(width: 900, height: 600)
@@ -82,6 +85,21 @@ struct MacTaskApp: App {
                     Task { await updater.checkForUpdates(userInitiated: true) }
                 }
                 .disabled(updater.state.isBusy)
+                Toggle(
+                    "开机自动启动",
+                    isOn: Binding(
+                        get: { loginItem.enabled },
+                        set: { enabled in
+                            Task {
+                                await loginItem.setEnabled(enabled)
+                                if let message = loginItem.message {
+                                    monitor.notice = message
+                                }
+                            }
+                        }
+                    )
+                )
+                .disabled(loginItem.updating)
             }
         }
     }

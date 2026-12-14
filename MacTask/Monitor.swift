@@ -65,7 +65,10 @@ final class Monitor: NSObject {
     }
 
     func mainWindowDidOpen(_ window: NSWindow?) {
-        if let window { mainWindow = window }
+        if let window {
+            mainWindow = window
+            window.collectionBehavior.insert(.moveToActiveSpace)
+        }
         guard !isMainWindowOpen else { return }
         isMainWindowOpen = true
         onDockVisibilityChange?(true)

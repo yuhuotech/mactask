@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import Testing
 
 @testable import MacTask
@@ -128,6 +129,7 @@ struct StatusTests {
         #expect(panel.level == .popUpMenu)
         #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
         #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        #expect(!panel.isReleasedWhenClosed)
         #expect(panel.canBecomeKey)
         #expect(!panel.canBecomeMain)
 
@@ -136,26 +138,246 @@ struct StatusTests {
         let centered = StatusBarPanelLayout.frame(
             for: NSSize(width: 340, height: 320),
             anchor: NSRect(x: 900, y: 876, width: 68, height: 24),
-            screenFrame: screen
+            screenFrame: screen,
+            menuHeight: 24
         )
         #expect(centered.origin.x == 764)
-        #expect(centered.maxY == 870)
+        #expect(centered.maxY == 871)
 
         // Right-edge clamping when status icon is near top-right corner of screen.
         let clampedRight = StatusBarPanelLayout.frame(
             for: NSSize(width: 340, height: 320),
             anchor: NSRect(x: 1360, y: 876, width: 68, height: 24),
-            screenFrame: screen
+            screenFrame: screen,
+            menuHeight: 24
         )
         #expect(clampedRight.maxX == 1432)
-        #expect(clampedRight.maxY == 870)
+        #expect(clampedRight.maxY == 871)
 
         // Left-edge clamping on narrow/secondary screen.
         let clampedLeft = StatusBarPanelLayout.frame(
             for: NSSize(width: 340, height: 320),
             anchor: NSRect(x: 10, y: 876, width: 68, height: 24),
-            screenFrame: screen
+            screenFrame: screen,
+            menuHeight: 24
         )
         #expect(clampedLeft.minX == 8)
+
+        // Cross-display / hidden fullscreen menu bar fallback (anchor == nil) docks cleanly at top-right.
+        let fallback = StatusBarPanelLayout.frame(
+            for: NSSize(width: 340, height: 320),
+            anchor: nil,
+            screenFrame: screen,
+            menuHeight: 24
+        )
+        #expect(fallback.maxX == 1428)
+        #expect(fallback.maxY == 871)
+
+        // Anchor above menu bar bottom must still stay below menu bar.
+        let highAnchor = StatusBarPanelLayout.frame(
+            for: NSSize(width: 340, height: 320),
+            anchor: NSRect(x: 900, y: 895, width: 68, height: 24),
+            screenFrame: screen,
+            menuHeight: 24
+        )
+        #expect(highAnchor.maxY == 871)
+
+        // Suppress immediate reopen when resign-key dismissed the panel during a status-icon click.
+        let anchor = NSRect(x: 900, y: 876, width: 68, height: 24)
+        #expect(
+            StatusBarPanelLayout.shouldSuppressReopen(
+                closedAt: 10.0, now: 10.05, mouseLocation: NSPoint(x: 920, y: 888), anchor: anchor))
+        #expect(
+            !StatusBarPanelLayout.shouldSuppressReopen(
+                closedAt: 10.0, now: 10.30, mouseLocation: NSPoint(x: 920, y: 888), anchor: anchor))
+        #expect(
+            !StatusBarPanelLayout.shouldSuppressReopen(
+                closedAt: 10.0, now: 10.05, mouseLocation: NSPoint(x: 500, y: 500), anchor: anchor))
+        #expect(
+            !StatusBarPanelLayout.shouldSuppressReopen(
+                closedAt: nil, now: 10.05, mouseLocation: NSPoint(x: 920, y: 888), anchor: anchor))
+
+        // Outside-click dismissal rules protect both the panel frame and the status bar anchor.
+        let panelFrame = NSRect(x: 764, y: 551, width: 340, height: 320)
+        #expect(
+            !StatusBarPanelLayout.shouldDismissOnClick(
+                location: NSPoint(x: 100, y: 100), panelFrame: panelFrame, anchor: anchor,
+                isPanelWindow: true, isAnchorWindow: false))
+        #expect(
+            !StatusBarPanelLayout.shouldDismissOnClick(
+                location: NSPoint(x: 100, y: 100), panelFrame: panelFrame, anchor: anchor,
+                isPanelWindow: false, isAnchorWindow: true))
+        #expect(
+            !StatusBarPanelLayout.shouldDismissOnClick(
+                location: NSPoint(x: 820, y: 650), panelFrame: panelFrame, anchor: anchor,
+                isPanelWindow: false, isAnchorWindow: false))
+        #expect(
+            !StatusBarPanelLayout.shouldDismissOnClick(
+                location: NSPoint(x: 920, y: 888), panelFrame: panelFrame, anchor: anchor,
+                isPanelWindow: false, isAnchorWindow: false))
+        #expect(
+            StatusBarPanelLayout.shouldDismissOnClick(
+                location: NSPoint(x: 200, y: 200), panelFrame: panelFrame, anchor: anchor,
+                isPanelWindow: false, isAnchorWindow: false))
+
+        // Secondary click recognizes both right-click and Control+Left-Click.
+        #expect(StatusBarPanelLayout.isSecondaryClick(eventType: .rightMouseUp, modifiers: []))
+        #expect(StatusBarPanelLayout.isSecondaryClick(eventType: .leftMouseUp, modifiers: [.control]))
+        #expect(!StatusBarPanelLayout.isSecondaryClick(eventType: .leftMouseUp, modifiers: []))
+        #expect(!StatusBarPanelLayout.isSecondaryClick(eventType: nil, modifiers: [.control]))
+    }
+
+    @MainActor @Test func loginItemManagerValidatesInstallPathAndHandlesLifecycle() async throws {
+        // Verify SMAppService.Status mapping and safe read-only status lookup.
+        #expect(MainAppLoginItemService.map(.notRegistered) == .notRegistered)
+        #expect(MainAppLoginItemService.map(.enabled) == .enabled)
+        #expect(MainAppLoginItemService.map(.requiresApproval) == .requiresApproval)
+        #expect(MainAppLoginItemService.map(.notFound) == .notFound)
+        _ = MainAppLoginItemService().currentStatus()
+
+        final class MockLoginService: LoginItemService, @unchecked Sendable {
+            private let lock = NSLock()
+            var status: LoginItemStatus = .notRegistered
+            var nextError: Error?
+            var openedSettingsCount = 0
+            var registerCount = 0
+            var unregisterDelay: Duration?
+
+            func currentStatus() -> LoginItemStatus { lock.withLock { status } }
+            func register() throws {
+                try lock.withLock {
+                    registerCount += 1
+                    if let nextError { throw nextError }
+                    status = .enabled
+                }
+            }
+            func unregister() async throws {
+                let delay = lock.withLock { unregisterDelay }
+                if let delay { try? await Task.sleep(for: delay) }
+                try lock.withLock {
+                    if let nextError { throw nextError }
+                    status = .notRegistered
+                }
+            }
+            func openSystemSettings() { lock.withLock { openedSettingsCount += 1 } }
+        }
+
+        let service = MockLoginService()
+        // Reject enabling when not installed in /Applications (using default bundlePathProvider too).
+        let defaultPathManager = LoginItemManager(service: service, observeAppActivation: false)
+        await defaultPathManager.setEnabled(true)
+        #expect(!defaultPathManager.enabled)
+        #expect(defaultPathManager.message?.contains("应用程序") == true)
+
+        let nonApps = LoginItemManager(
+            service: service, bundlePathProvider: { "/Users/test/Downloads/MacTask.app" },
+            observeAppActivation: false)
+        #expect(!nonApps.enabled)
+        await nonApps.setEnabled(true)
+        #expect(!nonApps.enabled)
+        #expect(nonApps.message?.contains("应用程序") == true)
+
+        // Enable, activation notification refresh, re-entrancy guard, requiresApproval, and error paths.
+        let center = NotificationCenter()
+        do {
+            let manager = LoginItemManager(
+                service: service, bundlePathProvider: { "/Applications/MacTask.app" },
+                notificationCenter: center, observeAppActivation: true)
+            await manager.toggle()
+            #expect(manager.enabled)
+            #expect(!manager.needsApproval)
+            #expect(manager.message == nil)
+
+            // Guard concurrent re-entrant mutation while an async unregister is in flight.
+            service.unregisterDelay = .milliseconds(120)
+            let pending = Task { await manager.toggle() }
+            try await waitUntil { manager.updating }
+            let countBefore = service.registerCount
+            await manager.setEnabled(true)
+            #expect(service.registerCount == countBefore)
+            await pending.value
+            service.unregisterDelay = nil
+            #expect(!manager.enabled)
+
+            // Activation notification refreshes approval state automatically.
+            service.status = .requiresApproval
+            center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+            try await waitUntil { manager.needsApproval }
+            #expect(manager.enabled)
+            #expect(manager.needsApproval)
+            #expect(manager.message?.contains("登录项") == true)
+            manager.openApprovalSettings()
+            #expect(service.openedSettingsCount == 1)
+
+            service.status = .notRegistered
+            service.nextError = NSError(
+                domain: "LoginTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "注册失败"])
+            await manager.setEnabled(true)
+            #expect(!manager.enabled)
+            #expect(manager.message == "注册失败")
+        }
+        // Posting after manager deallocation must be a clean no-op (observer removed in deinit).
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @MainActor @Test func statusBarContextMenuReflectsUpdateAndLoginStates() async {
+        final class StaticLoginService: LoginItemService, @unchecked Sendable {
+            private let lock = NSLock()
+            var status: LoginItemStatus = .notRegistered
+            func currentStatus() -> LoginItemStatus { lock.withLock { status } }
+            func register() throws {}
+            func unregister() async throws {}
+            func openSystemSettings() {}
+        }
+        struct StaticManifestTransport: UpdateTransport {
+            let json: Data
+            func fetchData(from url: URL, timeout: TimeInterval) async throws -> Data { json }
+            func downloadFile(
+                from url: URL, timeout: TimeInterval, onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> URL {
+                URL(fileURLWithPath: "/tmp/unused.zip")
+            }
+        }
+
+        let monitor = Monitor()
+        defer { monitor.setSleeping(true) }
+        let manifestJSON = Data(
+            """
+            {
+              "version": "9.9.9",
+              "build": "99",
+              "tag": "v9.9.9",
+              "minimumSystemVersion": "14.0",
+              "archive": {
+                "name": "MacTask-9.9.9.zip",
+                "url": "https://github.com/yuhuotech/mactask/releases/download/v9.9.9/MacTask-9.9.9.zip",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size": 1024
+              }
+            }
+            """.utf8)
+        let updater = Updater(
+            currentVersion: AppVersion(major: 0, minor: 2, patch: 1),
+            sources: [
+                UpdateSource(
+                    id: "direct", displayName: "GitHub 直连", proxyPrefix: nil, checkTimeout: 5, downloadTimeout: 5)
+            ],
+            transport: StaticManifestTransport(json: manifestJSON))
+        let loginService = StaticLoginService()
+        let loginItem = LoginItemManager(service: loginService, observeAppActivation: false)
+        let controller = StatusBarController(monitor: monitor, updater: updater, loginItem: loginItem)
+
+        let initialMenu = controller.buildContextMenu()
+        let initialTitles = initialMenu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        #expect(initialTitles == ["打开主窗口", "检查更新…", "开机自动启动", "退出 MacTask"])
+        #expect(initialMenu.items.first { $0.title == "开机自动启动" }?.state == .off)
+
+        await updater.checkForUpdates(userInitiated: true)
+        loginService.status = .requiresApproval
+        let updatedMenu = controller.buildContextMenu()
+        let updatedTitles = updatedMenu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        #expect(updatedTitles == ["打开主窗口", "更新至 v9.9.9 并重启", "开机自动启动", "打开登录项设置…", "退出 MacTask"])
+        #expect(updatedMenu.items.first { $0.title == "开机自动启动" }?.state == .on)
+        controller.menuDidClose(updatedMenu)
     }
 }
