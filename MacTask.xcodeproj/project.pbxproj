@@ -120,6 +120,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				PRODUCT_BUNDLE_IDENTIFIER = com.yuhuo.mactask;
+				DEVELOPMENT_TEAM = 3BH46GJY6D;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				MARKETING_VERSION = 0.2.0;
 				CURRENT_PROJECT_VERSION = 1;
@@ -134,6 +135,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				PRODUCT_BUNDLE_IDENTIFIER = com.yuhuo.mactask;
+				DEVELOPMENT_TEAM = 3BH46GJY6D;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				MARKETING_VERSION = 0.2.0;
 				CURRENT_PROJECT_VERSION = 1;

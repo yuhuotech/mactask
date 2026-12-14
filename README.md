@@ -11,7 +11,31 @@ bash scripts/build.sh
 open build/MacTask.app
 ```
 
-构建脚本使用本地临时签名。生成的应用没有 Developer ID 签名和公证，仅供本机开发试用。也可以用 Xcode 16 或更高版本打开 `MacTask.xcodeproj`，选择 MacTask 方案运行。
+默认构建使用本地临时签名，仅供本机开发试用。也可以用 Xcode 16 或更高版本打开 `MacTask.xcodeproj`，选择 MacTask 方案运行。
+
+## 生产构建与发布
+
+应用以非沙盒方式直接分发，需要 **Developer ID Application** 证书签名和 **Apple 公证（Notarization）**。
+
+1. **仅在本机执行正式签名构建**（生成 `arm64 + x86_64` Universal 通用包，自动选择有效期最长的 `Developer ID Application` 证书）：
+
+```sh
+bash scripts/build.sh release
+```
+
+2. **首次初始化公证凭据与 GitHub Secrets**（交互式写入本机 `notarytool` Profile 与仓库 Secrets，凭据不落盘）：
+
+```sh
+bash scripts/setup-release-secrets.sh
+```
+
+3. **本机完整发布**（构建、Developer ID 签名、公证、装订、生成 `.zip`/`.dmg`/`.sha256` 并端到端验收）：
+
+```sh
+bash scripts/release.sh
+```
+
+4. **GitHub Actions 自动发布**：先同步更新 `scripts/Info.plist` 和 `MacTask.xcodeproj/project.pbxproj` 中的版本号，提交后推送匹配标签（如 `git tag v0.2.0 && git push origin v0.2.0`），`.github/workflows/release.yml` 会自动测试、签名、公证并发布到 GitHub Release。
 
 ## 使用
 
