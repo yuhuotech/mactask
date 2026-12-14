@@ -120,4 +120,42 @@ struct StatusTests {
         #expect(monitor.status.speed != nil)
         #expect(monitor.snapshot.timestamp == nil)
     }
+
+    @MainActor @Test func menuPopoverPanelSupportsFullscreenSpacesAndClampsFrame() {
+        let panel = MenuPopoverPanel()
+        #expect(panel.styleMask.contains(.nonactivatingPanel))
+        #expect(panel.styleMask.contains(.borderless))
+        #expect(panel.level == .popUpMenu)
+        #expect(panel.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+        #expect(panel.canBecomeKey)
+        #expect(!panel.canBecomeMain)
+
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Normal centered positioning below menu bar.
+        let centered = StatusBarPanelLayout.frame(
+            for: NSSize(width: 340, height: 320),
+            anchor: NSRect(x: 900, y: 876, width: 68, height: 24),
+            screenFrame: screen
+        )
+        #expect(centered.origin.x == 764)
+        #expect(centered.maxY == 870)
+
+        // Right-edge clamping when status icon is near top-right corner of screen.
+        let clampedRight = StatusBarPanelLayout.frame(
+            for: NSSize(width: 340, height: 320),
+            anchor: NSRect(x: 1360, y: 876, width: 68, height: 24),
+            screenFrame: screen
+        )
+        #expect(clampedRight.maxX == 1432)
+        #expect(clampedRight.maxY == 870)
+
+        // Left-edge clamping on narrow/secondary screen.
+        let clampedLeft = StatusBarPanelLayout.frame(
+            for: NSSize(width: 340, height: 320),
+            anchor: NSRect(x: 10, y: 876, width: 68, height: 24),
+            screenFrame: screen
+        )
+        #expect(clampedLeft.minX == 8)
+    }
 }

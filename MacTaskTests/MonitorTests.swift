@@ -122,4 +122,31 @@ struct MonitorTests {
         monitor.setSleeping(false)
         #expect(monitor.snapshot.timestamp == nil)
     }
+
+    @MainActor @Test func dockVisibilityFollowsMainWindowCloseOnly() {
+        let monitor = Monitor()
+        defer { monitor.setSleeping(true) }
+        var events: [Bool] = []
+        monitor.onDockVisibilityChange = { events.append($0) }
+
+        monitor.mainWindowDidOpen(nil)
+        #expect(monitor.isMainWindowOpen)
+        #expect(events == [true])
+
+        // 仅遮挡或切换桌面时不应隐藏 Dock 图标。
+        monitor.setVisible(.main, false)
+        #expect(monitor.isMainWindowOpen)
+        #expect(events == [true])
+
+        // 真正关闭主窗口时隐藏 Dock 图标；重复关闭幂等不重复回调。
+        monitor.mainWindowDidClose()
+        monitor.mainWindowDidClose()
+        #expect(!monitor.isMainWindowOpen)
+        #expect(events == [true, false])
+
+        // 重新打开主窗口恢复 Dock 图标。
+        monitor.mainWindowDidOpen(nil)
+        #expect(monitor.isMainWindowOpen)
+        #expect(events == [true, false, true])
+    }
 }

@@ -10,10 +10,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func attach(monitor: Monitor, updater: Updater) {
         self.monitor = monitor
         self.updater = updater
+        monitor.onDockVisibilityChange = { [weak self] showInDock in
+            self?.setDockVisible(showInDock)
+        }
         if statusBar == nil {
             statusBar = StatusBarController(monitor: monitor, updater: updater)
         }
         updater.startBackgroundChecks()
+    }
+
+    private func setDockVisible(_ visible: Bool) {
+        if visible {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            return
+        }
+        // 等主窗口关闭流程在当前 RunLoop 完成后再隐藏 Dock 图标，避免焦点切换闪烁。
+        DispatchQueue.main.async { [weak self] in
+            guard self?.monitor?.isMainWindowOpen != true else { return }
+            if NSApp.activationPolicy() != .accessory {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
     }
 
     func showUpdatePanelIfWindowHidden() {

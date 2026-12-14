@@ -20,8 +20,10 @@ final class Monitor: NSObject {
     var reveal: ProcessID?
     var notice: String?
     weak var mainWindow: NSWindow?
+    private(set) var isMainWindowOpen = false
     var openMainWindow: (() -> Void)?
     var onStatusChange: ((StatusReading) -> Void)?
+    var onDockVisibilityChange: ((Bool) -> Void)?
     private let sampler = SystemSampler()
     private var visible: Set<Surface> = []
     private var sleeping = false
@@ -62,12 +64,33 @@ final class Monitor: NSObject {
         updatePolling()
     }
 
+    func mainWindowDidOpen(_ window: NSWindow?) {
+        if let window { mainWindow = window }
+        guard !isMainWindowOpen else { return }
+        isMainWindowOpen = true
+        onDockVisibilityChange?(true)
+    }
+
+    func mainWindowDidClose() {
+        setVisible(.main, false)
+        guard isMainWindowOpen else { return }
+        isMainWindowOpen = false
+        onDockVisibilityChange?(false)
+    }
+
     func showMainWindow() {
-        NSApp.activate(ignoringOtherApps: true)
+        isMainWindowOpen = true
+        onDockVisibilityChange?(true)
         if let openMainWindow {
             openMainWindow()
-        } else {
-            mainWindow?.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow?.makeKeyAndOrderFront(nil)
+        // 从 .accessory 切回 .regular 时补一次下一轮 RunLoop 激活，确保主窗口稳定置顶。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isMainWindowOpen else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.mainWindow?.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -166,8 +189,20 @@ struct WindowObserver: NSViewRepresentable {
     func makeNSView(context: Context) -> View {
         let view = View()
         view.changed = { window, visible in
-            if surface == .main, let window { monitor.mainWindow = window }
+            if surface == .main, let window {
+                monitor.mainWindow = window
+                if visible {
+                    monitor.mainWindowDidOpen(window)
+                }
+            }
             monitor.setVisible(surface, visible)
+        }
+        view.closed = {
+            if surface == .main {
+                monitor.mainWindowDidClose()
+            } else {
+                monitor.setVisible(surface, false)
+            }
         }
         return view
     }
@@ -176,6 +211,7 @@ struct WindowObserver: NSViewRepresentable {
 
     final class View: NSView {
         var changed: ((NSWindow?, Bool) -> Void)?
+        var closed: (() -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -197,7 +233,7 @@ struct WindowObserver: NSViewRepresentable {
         }
 
         @objc private func closing() {
-            changed?(window, false)
+            closed?()
         }
     }
 }
