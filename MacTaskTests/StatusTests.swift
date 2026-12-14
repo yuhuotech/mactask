@@ -92,10 +92,19 @@ struct StatusTests {
         #expect(firstData != fullData)
     }
 
+    @MainActor private func waitUntil(
+        timeout: Duration = .seconds(3), _ condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     @MainActor @Test func statusRunsWithNoVisibleWindowsAndResetsAfterSleep() async throws {
         let monitor = Monitor()
         defer { monitor.setSleeping(true) }
-        try await Task.sleep(for: .milliseconds(1500))
+        try await waitUntil { monitor.status.cpu != nil && monitor.status.speed != nil }
         #expect(monitor.snapshot.timestamp == nil)
         #expect(monitor.status.cpu != nil)
         #expect(monitor.status.networkError == nil)
@@ -105,9 +114,9 @@ struct StatusTests {
         #expect(monitor.status.cpu == nil)
         #expect(monitor.status.speed == nil)
         monitor.setSleeping(false)
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(monitor.status.speed == nil)
-        try await Task.sleep(for: .milliseconds(1100))
+        try await waitUntil { monitor.status.speed != nil }
         #expect(monitor.status.speed != nil)
         #expect(monitor.snapshot.timestamp == nil)
     }

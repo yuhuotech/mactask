@@ -84,9 +84,10 @@ final class Monitor: NSObject {
                 let reading = await sampler.status(reset: first)
                 guard !Task.isCancelled else { return }
                 self?.updateStatus(reading)
+                let waitTolerance: Duration = first ? .milliseconds(20) : .milliseconds(100)
                 first = false
                 do {
-                    try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100))
+                    try await Task.sleep(for: .seconds(1), tolerance: waitTolerance)
                 } catch is CancellationError {
                     return
                 } catch {
