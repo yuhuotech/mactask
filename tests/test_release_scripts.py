@@ -419,7 +419,7 @@ class CliEntrypointTests(unittest.TestCase):
             repo = make_fixture_repo(Path(td), version="0.5.0", build="7")
             gh_out = Path(td) / "github_output.txt"
             buf = io.StringIO()
-            with mock.patch("sys.stdout", buf):
+            with mock.patch.dict(mod.os.environ, {}, clear=True), mock.patch("sys.stdout", buf):
                 code = mod.main(["--root", str(repo), "--github-output", str(gh_out)])
             self.assertEqual(code, 0)
             self.assertEqual(buf.getvalue().strip(), "MacTask-universal-0.5.0")
@@ -428,8 +428,14 @@ class CliEntrypointTests(unittest.TestCase):
             self.assertIn("build=7\n", output_text)
             self.assertIn("name=MacTask-universal-0.5.0\n", output_text)
 
+            ci_buf = io.StringIO()
+            ci_env = {"GITHUB_ACTIONS": "true", "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v0.5.0"}
+            with mock.patch.dict(mod.os.environ, ci_env, clear=True), mock.patch("sys.stdout", ci_buf):
+                self.assertEqual(mod.main(["--root", str(repo), "--require-tag"]), 0)
+            self.assertEqual(ci_buf.getvalue().strip(), "MacTask-universal-0.5.0")
+
             err_buf = io.StringIO()
-            with mock.patch("sys.stderr", err_buf):
+            with mock.patch.dict(mod.os.environ, {}, clear=True), mock.patch("sys.stderr", err_buf):
                 bad_code = mod.main(["--root", str(Path(td) / "nope")])
             self.assertEqual(bad_code, 1)
             self.assertIn("Missing Info.plist", err_buf.getvalue())
