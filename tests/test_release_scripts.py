@@ -230,6 +230,15 @@ class SigningIdentityTests(unittest.TestCase):
         self.assertEqual(nb.year, 2026)
         self.assertEqual(na.year, 2027)
 
+        # macOS built-in LibreSSL outputs uppercase "SHA1 Fingerprint=".
+        libressl_x509 = (
+            "notBefore=Oct 10 03:00:17 2026 GMT\n"
+            "notAfter=Feb  1 22:12:15 2027 GMT\n"
+            "SHA1 Fingerprint=68:E4:FF:D4:D3:EC:B9:C4:72:0C:E1:7C:32:DA:02:A6:1B:B5:71:E8\n"
+        )
+        libre_sha1, _, _ = release_lib.parse_openssl_cert_dates(libressl_x509)
+        self.assertEqual(libre_sha1, "68E4FFD4D3ECB9C4720CE17C32DA02A61BB571E8")
+
         with self.assertRaises(release_lib.ReleaseError):
             release_lib.parse_openssl_cert_dates("bad output")
 

@@ -23,7 +23,7 @@ IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(?:\s+\
 PBX_SETTING_RE = re.compile(r"\b(MARKETING_VERSION|CURRENT_PROJECT_VERSION|PRODUCT_BUNDLE_IDENTIFIER)\s*=\s*([^;]+);")
 NOT_AFTER_RE = re.compile(r"^notAfter=(.+)$", re.MULTILINE)
 NOT_BEFORE_RE = re.compile(r"^notBefore=(.+)$", re.MULTILINE)
-SHA1_FINGERPRINT_RE = re.compile(r"^sha1 Fingerprint=([0-9A-Fa-f:]+)$", re.MULTILINE)
+SHA1_FINGERPRINT_RE = re.compile(r"^sha-?1 Fingerprint=([0-9A-Fa-f:]+)$", re.MULTILINE | re.IGNORECASE)
 
 
 class ReleaseError(RuntimeError):
