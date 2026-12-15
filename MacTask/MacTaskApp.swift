@@ -77,9 +77,16 @@ struct MacTaskApp: App {
                 }
         }
         .defaultSize(width: 980, height: 640)
-        .windowToolbarStyle(.unified)
+        .windowToolbarStyle(.unifiedCompact)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .textEditing) {
+                Button("搜索") {
+                    monitor.requestSearchFocus()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!monitor.isMainWindowOpen)
+            }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") {
                     delegate.showUpdatePanelIfWindowHidden()

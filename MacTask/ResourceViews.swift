@@ -171,21 +171,29 @@ struct Meter: View {
     let gradient: GradientPair
     var height: CGFloat = 8
     var showTicks: Bool = false
+    var shimmering: Bool = false
 
     @Environment(\.colorScheme) private var scheme
 
-    init(value: Double?, color: Color, height: CGFloat = 8, showTicks: Bool = false) {
+    init(
+        value: Double?, color: Color, height: CGFloat = 8, showTicks: Bool = false, shimmering: Bool = false
+    ) {
         self.value = value
         self.gradient = GradientPair(start: color, end: color.opacity(0.85))
         self.height = height
         self.showTicks = showTicks
+        self.shimmering = shimmering
     }
 
-    init(value: Double?, gradient: GradientPair, height: CGFloat = 8, showTicks: Bool = false) {
+    init(
+        value: Double?, gradient: GradientPair, height: CGFloat = 8, showTicks: Bool = false,
+        shimmering: Bool = false
+    ) {
         self.value = value
         self.gradient = gradient
         self.height = height
         self.showTicks = showTicks
+        self.shimmering = shimmering
     }
 
     var body: some View {
@@ -211,6 +219,7 @@ struct Meter: View {
                 }
                 if let clamped, clamped > 0 {
                     let fillWidth = max(height, proxy.size.width * clamped)
+                    let clampedWidth = min(proxy.size.width, fillWidth)
                     Capsule()
                         .fill(gradient.linear)
                         .overlay(alignment: .top) {
@@ -225,11 +234,17 @@ struct Meter: View {
                                 .padding(.horizontal, 1)
                                 .frame(height: max(2, height * 0.48))
                         }
+                        .overlay {
+                            if shimmering {
+                                MeterShimmerBand(width: clampedWidth)
+                                    .clipShape(Capsule())
+                            }
+                        }
                         .shadow(color: gradient.start.opacity(scheme == .dark ? 0.35 : 0.25), radius: 3, y: 1)
-                        .frame(width: min(proxy.size.width, fillWidth))
+                        .frame(width: clampedWidth)
                 }
             }
-            .animation(.easeOut(duration: 0.28), value: clamped)
+            .animation(.easeOut(duration: 0.35), value: clamped)
         }
         .frame(height: height)
         .accessibilityHidden(true)
@@ -239,6 +254,27 @@ struct Meter: View {
         Rectangle()
             .fill(Theme.subtleSeparator(for: scheme))
             .frame(width: 0.75, height: height * 0.55)
+    }
+}
+
+private struct MeterShimmerBand: View {
+    let width: CGFloat
+    @State private var phase: CGFloat = -0.45
+
+    var body: some View {
+        let bandWidth = max(36, width * 0.42)
+        LinearGradient(
+            colors: [.clear, .white.opacity(0.65), .clear],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        .frame(width: bandWidth)
+        .offset(x: phase * (width + bandWidth))
+        .onAppear {
+            withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
+                phase = 1.05
+            }
+        }
     }
 }
 

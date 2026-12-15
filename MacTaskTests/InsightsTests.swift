@@ -402,6 +402,18 @@ struct InsightsTests {
 
         monitor.locate(pid: 99999)
         #expect(monitor.notice == "该进程已退出")
+
+        // PID 复用时间戳不匹配时不误删新进程；匹配时立即从列表移除并清除选中。
+        monitor.locate(pid: 4242)
+        monitor.markProcessTerminated(pid: 4242, expectedStartMicros: 12345, message: "忽略旧进程")
+        #expect(monitor.snapshot.rows.count == 1)
+        #expect(monitor.selection == target.id)
+
+        monitor.markProcessTerminated(pid: 4242, expectedStartMicros: 99, message: "已结束 TestApp")
+        #expect(monitor.snapshot.rows.isEmpty)
+        #expect(monitor.selection == nil)
+        #expect(monitor.reveal == nil)
+        #expect(monitor.notice == "已结束 TestApp")
     }
 
     @MainActor @Test func processAndStorageInspectorReadLiveDetailsAndFormatHelpers() throws {
@@ -484,5 +496,410 @@ struct InsightsTests {
         let syntheticDetail = StorageInspector.inspect(syntheticEntry)
         #expect(syntheticDetail.directChildCount == nil)
         #expect(syntheticDetail.createdAt == nil)
+    }
+
+    @MainActor @Test func processTerminatorGuardsSignalsAndLiveChildTermination() throws {
+        // 自身进程与系统核心进程均不可结束。
+        let selfDetail = ProcessInspector.inspect(pid: getpid(), fallbackName: "MacTaskTests")
+        #expect(!selfDetail.canTerminate)
+        #expect(selfDetail.terminationBlockReason != nil)
+        #expect(selfDetail.startMicros != nil)
+
+        final class SignalRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var signals: [(Int32, Int32)] = []
+            var nextResults: [Int32: Int32] = [:]
+
+            func send(_ pid: Int32, _ sig: Int32) -> Int32 {
+                lock.withLock {
+                    signals.append((pid, sig))
+                    return nextResults[sig] ?? 0
+                }
+            }
+
+            func reset(_ results: [Int32: Int32] = [:]) {
+                lock.withLock {
+                    signals.removeAll()
+                    nextResults = results
+                }
+            }
+
+            func snapshot() -> [(Int32, Int32)] {
+                lock.withLock { signals }
+            }
+        }
+
+        let recorder = SignalRecorder()
+        let terminator = ProcessTerminator(
+            currentPID: 500,
+            signalSender: { pid, sig in recorder.send(pid, sig) },
+            startMicrosReader: { pid in pid == 800 ? 2222 : 1111 },
+            appTerminator: { pid in pid == 700 }
+        )
+
+        // Eligibility 覆盖所有保护与错误码分支。
+        #expect(!terminator.eligibility(pid: 0).allowed)
+        #expect(!terminator.eligibility(pid: 1).allowed)
+        #expect(!terminator.eligibility(pid: -9).allowed)
+        #expect(!terminator.eligibility(pid: 500).allowed)
+        recorder.reset([0: 0])
+        #expect(terminator.eligibility(pid: 600).allowed)
+        recorder.reset([0: EPERM])
+        #expect(!terminator.eligibility(pid: 600).allowed)
+        recorder.reset([0: ESRCH])
+        #expect(!terminator.eligibility(pid: 600).allowed)
+        recorder.reset([0: EINVAL])
+        #expect(!terminator.eligibility(pid: 600).allowed)
+
+        // isAlive 检查系统进程、退出态、他用户存活与 PID 复用。
+        #expect(!terminator.isAlive(pid: 1, expectedStartMicros: nil))
+        recorder.reset([0: ESRCH])
+        #expect(!terminator.isAlive(pid: 600, expectedStartMicros: 1111))
+        recorder.reset([0: EPERM])
+        #expect(terminator.isAlive(pid: 600, expectedStartMicros: 1111))
+        recorder.reset([0: 0])
+        #expect(!terminator.isAlive(pid: 800, expectedStartMicros: 1111))
+        #expect(terminator.isAlive(pid: 800, expectedStartMicros: 2222))
+
+        // Protected PID 与探活阶段错误。
+        if case .protectedProcess = terminator.terminate(
+            ProcessTerminationTarget(pid: 1, name: "launchd", expectedStartMicros: nil), mode: .force)
+        {
+        } else {
+            Issue.record("Expected protectedProcess for PID 1")
+        }
+
+        if case .protectedProcess = terminator.terminate(
+            ProcessTerminationTarget(pid: 500, name: "MacTask", expectedStartMicros: nil), mode: .graceful)
+        {
+        } else {
+            Issue.record("Expected protectedProcess for self PID")
+        }
+
+        recorder.reset([0: ESRCH])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 600, name: "Gone", expectedStartMicros: nil), mode: .graceful)
+                == .alreadyExited)
+        recorder.reset([0: EPERM])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 600, name: "Root", expectedStartMicros: nil), mode: .force)
+                == .permissionDenied)
+        recorder.reset([0: EINVAL])
+        if case .failed = terminator.terminate(
+            ProcessTerminationTarget(pid: 600, name: "Bad", expectedStartMicros: nil), mode: .force)
+        {
+        } else {
+            Issue.record("Expected failed for EINVAL probe")
+        }
+
+        // PID 复用（启动时间戳不匹配）时不发送终止信号。
+        recorder.reset([0: 0])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 800, name: "Reused", expectedStartMicros: 1111), mode: .force)
+                == .alreadyExited)
+        #expect(recorder.snapshot().map(\.1) == [0])
+
+        // 常规桌面应用优雅退出走 appTerminator；强制退出仍直接发 SIGKILL。
+        recorder.reset([0: 0])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 700, name: "GUIApp", expectedStartMicros: 1111), mode: .graceful)
+                == .signalSent(.graceful))
+        #expect(recorder.snapshot().map(\.1) == [0])
+
+        recorder.reset([0: 0])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 700, name: "GUIApp", expectedStartMicros: 1111), mode: .force)
+                == .signalSent(.force))
+        #expect(recorder.snapshot().map(\.1) == [0, SIGKILL])
+
+        // 非 GUI 进程优雅退出发送 SIGTERM，并覆盖发送阶段错误码。
+        recorder.reset([0: 0, SIGTERM: 0])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 600, name: "Worker", expectedStartMicros: 1111), mode: .graceful)
+                == .signalSent(.graceful))
+        #expect(recorder.snapshot().map(\.1) == [0, SIGTERM])
+
+        recorder.reset([0: 0, SIGTERM: ESRCH])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 600, name: "Worker", expectedStartMicros: 1111), mode: .graceful)
+                == .alreadyExited)
+        recorder.reset([0: 0, SIGKILL: EPERM])
+        #expect(
+            terminator.terminate(
+                ProcessTerminationTarget(pid: 600, name: "Worker", expectedStartMicros: 1111), mode: .force)
+                == .permissionDenied)
+        recorder.reset([0: 0, SIGKILL: EINVAL])
+        if case .failed = terminator.terminate(
+            ProcessTerminationTarget(pid: 600, name: "Worker", expectedStartMicros: 1111), mode: .force)
+        {
+        } else {
+            Issue.record("Expected failed for EINVAL signal send")
+        }
+
+        // 真实子进程端到端验证：优雅退出 (SIGTERM) 与强制结束 (SIGKILL)。
+        for mode in [ProcessTerminationMode.graceful, .force] {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["30"]
+            try child.run()
+            defer {
+                if child.isRunning {
+                    child.terminate()
+                    child.waitUntilExit()
+                }
+            }
+            let pid = child.processIdentifier
+            let detail = ProcessInspector.inspect(pid: pid, fallbackName: "sleep")
+            #expect(detail.canTerminate)
+            #expect(detail.startMicros != nil)
+            #expect(ProcessTerminator.live.isAlive(pid: pid, expectedStartMicros: detail.startMicros))
+
+            let target = ProcessTerminationTarget(
+                pid: pid, name: "sleep", expectedStartMicros: detail.startMicros)
+            #expect(ProcessTerminator.live.terminate(target, mode: mode) == .signalSent(mode))
+            child.waitUntilExit()
+            #expect(!ProcessTerminator.live.isAlive(pid: pid, expectedStartMicros: detail.startMicros))
+            #expect(ProcessTerminator.live.terminate(target, mode: mode) == .alreadyExited)
+        }
+    }
+
+    @MainActor @Test func memoryReclaimEngineGuardsLifecycleAndLiveBackendSmoke() async throws {
+        let gib = MemoryReclaimEngine.gib
+        let mib = MemoryReclaimEngine.mib
+
+        // Budget & adaptive step policies across headroom tiers.
+        let baseBefore = MemoryReclaimSnapshot(
+            usedBytes: 24 * gib, totalBytes: 48 * gib, freeBytes: 4 * gib,
+            externalBytes: 10 * gib, purgeableBytes: 512 * mib, speculativeBytes: 0,
+            compressorBytes: 6 * gib, swapouts: 1_000
+        )
+        #expect(baseBefore.reclaimableCacheBytes == 10 * gib + 512 * mib)
+        #expect(baseBefore.headroomBytes == 14 * gib + 512 * mib)
+        #expect(baseBefore.capacity.used == 24 * gib && baseBefore.capacity.total == 48 * gib)
+        #expect(MemoryReclaimEngine.targetBudget(for: baseBefore) == 16 * gib + 512 * mib)
+        #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 8 * gib).chunkBytes == 256 * mib)
+        #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 4 * gib).chunkBytes == 128 * mib)
+        #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 1 * gib).chunkBytes == 64 * mib)
+
+        final class FakeBackend: MemoryReclaimBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var snapshots: [MemoryReclaimSnapshot?]
+            var pressureAtStep: [Int32]
+            var failAllocAfter: Int?
+            var allocatedHandles: [UInt] = []
+            var deallocatedHandles: [UInt] = []
+            var selfReliefCount = 0
+            private var snapIndex = 0
+            private var pressureIndex = 0
+            private var nextHandle: UInt = 1
+
+            init(
+                snapshots: [MemoryReclaimSnapshot?],
+                pressureAtStep: [Int32] = [1],
+                failAllocAfter: Int? = nil
+            ) {
+                self.snapshots = snapshots
+                self.pressureAtStep = pressureAtStep
+                self.failAllocAfter = failAllocAfter
+            }
+
+            func readSnapshot() -> MemoryReclaimSnapshot? {
+                lock.withLock {
+                    guard !snapshots.isEmpty else { return nil }
+                    let idx = min(snapIndex, snapshots.count - 1)
+                    snapIndex += 1
+                    return snapshots[idx]
+                }
+            }
+
+            func readPressureLevel() -> Int32 {
+                lock.withLock {
+                    let idx = min(pressureIndex, pressureAtStep.count - 1)
+                    pressureIndex += 1
+                    return pressureAtStep[idx]
+                }
+            }
+
+            func allocateAndTouch(bytes: UInt64) -> UInt? {
+                lock.withLock {
+                    if let limit = failAllocAfter, allocatedHandles.count >= limit { return nil }
+                    let h = nextHandle
+                    nextHandle += 1
+                    allocatedHandles.append(h)
+                    return h
+                }
+            }
+
+            func deallocate(handle: UInt, bytes: UInt64) {
+                lock.withLock { deallocatedHandles.append(handle) }
+            }
+
+            func releaseSelfAllocator() {
+                lock.withLock { selfReliefCount += 1 }
+            }
+
+            func sleep(milliseconds: UInt64) {}
+        }
+
+        // 1) Snapshot unreadable -> returns nil.
+        #expect(MemoryReclaimEngine.run(backend: FakeBackend(snapshots: [nil]), settleMs: 0) == nil)
+
+        // 2) Already under WARN pressure -> skips allocation entirely.
+        let highPressureBackend = FakeBackend(snapshots: [baseBefore, baseBefore], pressureAtStep: [2])
+        let skipped = try #require(MemoryReclaimEngine.run(backend: highPressureBackend, settleMs: 0))
+        #expect(skipped.stopReason == .alreadyUnderPressure)
+        #expect(skipped.kind == .skippedHighPressure)
+        #expect(skipped.pillText == "系统压力偏高")
+        #expect(skipped.deltaSummary != nil && !skipped.tooltipText.isEmpty)
+        #expect(highPressureBackend.allocatedHandles.isEmpty)
+
+        // 3) Reaches WARN after 2 chunks, deallocates all, reports genuine used memory reduction.
+        let afterReclaimed = MemoryReclaimSnapshot(
+            usedBytes: 22 * gib, totalBytes: 48 * gib, freeBytes: 8 * gib,
+            externalBytes: 8 * gib, purgeableBytes: 0, speculativeBytes: 0,
+            compressorBytes: 6 * gib, swapouts: 1_000
+        )
+        let warnBackend = FakeBackend(
+            snapshots: [baseBefore, baseBefore, baseBefore, afterReclaimed],
+            pressureAtStep: [1, 1, 1, 2]
+        )
+        var progressSteps: [Double] = []
+        let reclaimed = try #require(
+            MemoryReclaimEngine.run(
+                backend: warnBackend, settleMs: 0, onProgress: { progressSteps.append($0) })
+        )
+        #expect(reclaimed.stopReason == .pressureWarning)
+        #expect(reclaimed.kind == .reclaimedUsed)
+        #expect(reclaimed.reclaimedUsedBytes == 2 * gib)
+        #expect(reclaimed.pillText.contains("已释放"))
+        #expect(reclaimed.deltaSummary?.contains("→") == true)
+        #expect(reclaimed.tooltipText.contains("净释放"))
+        #expect(warnBackend.allocatedHandles == warnBackend.deallocatedHandles)
+        #expect(progressSteps.last == 1.0)
+
+        // 4) Swap guard halts immediately when swapouts spike.
+        let swapSpiked = MemoryReclaimSnapshot(
+            usedBytes: 24 * gib, totalBytes: 48 * gib, freeBytes: 4 * gib,
+            externalBytes: 9 * gib, purgeableBytes: 0, speculativeBytes: 0,
+            compressorBytes: 6 * gib, swapouts: 5_000
+        )
+        let swapBackend = FakeBackend(snapshots: [baseBefore, swapSpiked, swapSpiked], pressureAtStep: [1])
+        let swapOutcome = try #require(MemoryReclaimEngine.run(backend: swapBackend, settleMs: 0))
+        #expect(swapOutcome.stopReason == .swapGuard)
+        #expect(swapOutcome.kind == .refreshedCache)
+        #expect(swapOutcome.pillText.contains("已清缓存"))
+        #expect(swapOutcome.deltaSummary != nil && swapOutcome.tooltipText.contains("清理缓存"))
+
+        // 5) Timeout, allocation failure, cancellation, and optimal-state reporting.
+        let smallBefore = MemoryReclaimSnapshot(
+            usedBytes: 2 * gib, totalBytes: 4 * gib, freeBytes: 128 * mib,
+            externalBytes: 0, purgeableBytes: 0, speculativeBytes: 0,
+            compressorBytes: 0, swapouts: 0
+        )
+        var tick: TimeInterval = 0
+        let timeoutBackend = FakeBackend(snapshots: [smallBefore, smallBefore], pressureAtStep: [1])
+        let timedOut = try #require(
+            MemoryReclaimEngine.run(
+                backend: timeoutBackend, timeoutSeconds: 1.0, settleMs: 0,
+                now: {
+                    tick += 2.0
+                    return tick
+                }
+            )
+        )
+        #expect(timedOut.stopReason == .timeout)
+        #expect(timedOut.kind == .alreadyOptimal)
+        #expect(timedOut.pillText == "内存已最佳")
+        #expect(timedOut.deltaSummary != nil && !timedOut.tooltipText.isEmpty)
+
+        let failAllocBackend = FakeBackend(
+            snapshots: [smallBefore, smallBefore, smallBefore], pressureAtStep: [1], failAllocAfter: 1)
+        let allocFailed = try #require(MemoryReclaimEngine.run(backend: failAllocBackend, settleMs: 0))
+        #expect(allocFailed.stopReason == .allocationFailed)
+        #expect(failAllocBackend.allocatedHandles == failAllocBackend.deallocatedHandles)
+
+        let cancelBackend = FakeBackend(snapshots: [smallBefore, smallBefore], pressureAtStep: [1])
+        let cancelled = try #require(
+            MemoryReclaimEngine.run(backend: cancelBackend, settleMs: 0, isCancelled: { true }))
+        #expect(cancelled.stopReason == .cancelled)
+        #expect(cancelled.kind == .cancelled)
+        #expect(cancelled.pillText == "已取消释放")
+        #expect(cancelled.deltaSummary == nil && cancelled.tooltipText.contains("已取消"))
+
+        // 6) Live backend lightweight smoke test (single 64 KB block, zero pressure impact).
+        let liveBackend = LiveMemoryReclaimBackend()
+        let liveSnap = try #require(liveBackend.readSnapshot())
+        #expect(liveSnap.totalBytes == ProcessInfo.processInfo.physicalMemory)
+        #expect(liveBackend.readPressureLevel() >= 1)
+        liveBackend.markPressureSourceTriggered()
+        #expect(liveBackend.readPressureLevel() == 2)
+        liveBackend.resetPressureSource()
+        let handle = try #require(liveBackend.allocateAndTouch(bytes: 65_536))
+        liveBackend.deallocate(handle: handle, bytes: 65_536)
+        liveBackend.releaseSelfAllocator()
+        liveBackend.sleep(milliseconds: 1)
+
+        // 7) MemoryReclaimer Observable lifecycle + Monitor stabilization during reclaim.
+        let monitor = Monitor()
+        defer { monitor.setSleeping(true) }
+        let row = ProcessRow(id: ProcessID(pid: 77, start: 1), name: "App", cpu: 1, memory: 100)
+        monitor.apply(Snapshot(timestamp: Date(), cpu: 5, memory: baseBefore.capacity, rows: [row]))
+        monitor.setMemoryReclaimActive(true)
+        // Intermediate high-memory spike during reclaim is suppressed.
+        monitor.apply(
+            Snapshot(
+                timestamp: Date(), cpu: 8, memory: Capacity(used: 44 * gib, total: 48 * gib), rows: []))
+        #expect(monitor.snapshot.memory?.used == 24 * gib)
+        #expect(monitor.snapshot.rows.count == 1)
+        monitor.applyReclaimedMemory(afterReclaimed.capacity)
+        #expect(!monitor.isReclaimingMemory)
+        #expect(monitor.snapshot.memory?.used == 22 * gib)
+
+        let reclaimer = MemoryReclaimer(
+            backendFactory: {
+                FakeBackend(
+                    snapshots: [baseBefore, baseBefore, afterReclaimed],
+                    pressureAtStep: [1, 1, 2]
+                )
+            },
+            resultDisplayDuration: .milliseconds(80),
+            settleMs: 0
+        )
+        var finishedOutcome: MemoryReclaimOutcome?
+        reclaimer.start { outcome in finishedOutcome = outcome }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while finishedOutcome == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(finishedOutcome?.kind == .reclaimedUsed)
+        if case .finished(let stateOutcome) = reclaimer.state {
+            #expect(stateOutcome.reclaimedUsedBytes == 2 * gib)
+        } else {
+            Issue.record("Expected finished state")
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(reclaimer.state == .idle)
+
+        let failingReclaimer = MemoryReclaimer(
+            backendFactory: { FakeBackend(snapshots: [nil]) },
+            resultDisplayDuration: .seconds(5),
+            settleMs: 0
+        )
+        var failedCalled = false
+        failingReclaimer.start { _ in failedCalled = true }
+        let failDeadline = ContinuousClock.now + .seconds(2)
+        while !failedCalled, ContinuousClock.now < failDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .failed = failingReclaimer.state {} else { Issue.record("Expected failed state") }
+        failingReclaimer.dismissResult()
+        #expect(failingReclaimer.state == .idle)
     }
 }

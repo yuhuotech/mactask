@@ -8,10 +8,12 @@ struct ProcessDetailDrawer: View {
     let virtualTraffic: Bool
     let accent: Color
     let onLocateProcess: (() -> Void)?
+    let onTerminate: (ProcessTerminationTarget, ProcessTerminationMode) -> Void
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var copiedLabel: String?
+    @State private var pendingTermination: ProcessTerminationTarget?
 
     var body: some View {
         let downColor = Theme.downloadColor(for: scheme)
@@ -49,14 +51,15 @@ struct ProcessDetailDrawer: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if let onLocateProcess {
                         drawerAction("定位进程", symbol: "scope", tint: accent, action: onLocateProcess)
                     }
                     if let revealPath = detail.revealPath {
-                        drawerAction("访达中显示", symbol: "arrow.up.forward.square", tint: nil) {
+                        drawerAction("访达", symbol: "arrow.up.forward.square", tint: nil) {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
                         }
+                        .help("在访达中显示")
                     }
                     if let exePath = detail.executablePath {
                         drawerAction(
@@ -74,6 +77,22 @@ struct ProcessDetailDrawer: View {
                     ) {
                         copyToPasteboard(String(detail.pid), tag: "pid")
                     }
+                    let dangerTint = Theme.metricAccent(.cpu, level: .critical, scheme: scheme)
+                    drawerAction(
+                        "结束进程",
+                        symbol: "xmark.octagon.fill",
+                        tint: detail.canTerminate ? dangerTint : nil
+                    ) {
+                        pendingTermination = ProcessTerminationTarget(
+                            pid: detail.pid,
+                            name: detail.name,
+                            expectedStartMicros: processRow?.id.start ?? networkRow?.processID?.start
+                                ?? detail.startMicros
+                        )
+                    }
+                    .disabled(!detail.canTerminate)
+                    .opacity(detail.canTerminate ? 1 : 0.45)
+                    .help(detail.terminationBlockReason ?? "结束或强制退出该进程")
                     Button(action: onClose) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))
@@ -198,6 +217,28 @@ struct ProcessDetailDrawer: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .background(Theme.windowCanvas(for: scheme).opacity(scheme == .dark ? 0.65 : 0.72))
+        .alert(
+            "结束进程「\(pendingTermination?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingTermination != nil },
+                set: { if !$0 { pendingTermination = nil } }
+            ),
+            presenting: pendingTermination
+        ) { target in
+            Button("正常退出") {
+                pendingTermination = nil
+                onTerminate(target, .graceful)
+            }
+            Button("强制结束", role: .destructive) {
+                pendingTermination = nil
+                onTerminate(target, .force)
+            }
+            Button("取消", role: .cancel) {
+                pendingTermination = nil
+            }
+        } message: { target in
+            Text("PID \(target.pid) · 「正常退出」会请求进程安全保存后退出；若进程无响应，可选择「强制结束」（未保存数据可能丢失）。")
+        }
     }
 
     private var uptimeText: String {

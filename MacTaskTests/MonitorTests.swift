@@ -96,7 +96,7 @@ struct MonitorTests {
     }
 
     @MainActor @Test func sharedPollingStopsAndRestarts() async throws {
-        let monitor = Monitor()
+        let monitor = Monitor(mainOcclusionGrace: .zero)
         monitor.setVisible(.main, true)
         defer {
             monitor.setVisible(.main, false)
@@ -114,44 +114,70 @@ struct MonitorTests {
         monitor.setVisible(.panel, false)
         try await Task.sleep(for: .milliseconds(2500))
         #expect(monitor.snapshot.timestamp == updated)
+        // 重新恢复可见时保留已有列表不闪白，并在后台平滑刷新。
+        let previousRows = monitor.snapshot.rows
         monitor.setVisible(.main, true)
-        #expect(monitor.snapshot.timestamp == nil)
-        try await waitUntil { monitor.snapshot.timestamp != nil }
-        #expect(monitor.snapshot.timestamp != nil)
-        #expect(monitor.snapshot.cpu == nil)
+        #expect(monitor.snapshot.rows.count == previousRows.count)
+        try await waitUntil { monitor.snapshot.timestamp.map { $0 > updated } == true }
+        #expect(monitor.snapshot.timestamp.map { $0 > updated } == true)
+        // 休眠唤醒后会清空陈旧快照重新采集。
         monitor.setSleeping(true)
+        #expect(monitor.snapshot.timestamp == nil)
         monitor.setSleeping(false)
         #expect(monitor.snapshot.timestamp == nil)
     }
 
-    @MainActor @Test func dockVisibilityFollowsMainWindowCloseOnly() {
-        let monitor = Monitor()
+    @MainActor @Test func dockVisibilityFollowsMainWindowCloseOnly() async throws {
+        let monitor = Monitor(mainOcclusionGrace: .milliseconds(150))
         defer { monitor.setSleeping(true) }
         var events: [Bool] = []
         monitor.onDockVisibilityChange = { events.append($0) }
 
         monitor.mainWindowDidOpen(nil)
+        monitor.setVisible(.main, true)
         #expect(monitor.isMainWindowOpen)
+        #expect(monitor.mainVisible)
         #expect(events == [true])
 
-        // 仅遮挡或切换桌面时不应隐藏 Dock 图标。
+        // 仅短时遮挡或切全屏时：不隐藏 Dock 图标，且在宽限期内保持采样不断流。
         monitor.setVisible(.main, false)
         #expect(monitor.isMainWindowOpen)
+        #expect(monitor.mainVisible)
         #expect(events == [true])
+        monitor.setVisible(.main, true)
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(monitor.mainVisible)
 
-        // 真正关闭主窗口时隐藏 Dock 图标；重复关闭幂等不重复回调。
+        // 超过宽限期仍被遮挡则自动暂停以省电。
+        monitor.setVisible(.main, false)
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(!monitor.mainVisible)
+        #expect(monitor.isMainWindowOpen)
+
+        // 真正关闭主窗口时立即隐藏 Dock 图标并停止采样；重复关闭幂等不重复回调。
+        monitor.setVisible(.main, true)
         monitor.mainWindowDidClose()
         monitor.mainWindowDidClose()
         #expect(!monitor.isMainWindowOpen)
+        #expect(!monitor.mainVisible)
         #expect(events == [true, false])
 
-        // 重新打开主窗口恢复 Dock 图标，并为主窗口附加 .moveToActiveSpace 以跨桌面跟随。
+        // 重新打开主窗口恢复 Dock 图标，且不常驻 .moveToActiveSpace 以保留桌面 Z 序。
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled],
             backing: .buffered, defer: true)
+        window.collectionBehavior.insert(.moveToActiveSpace)
         monitor.mainWindowDidOpen(window)
         #expect(monitor.isMainWindowOpen)
         #expect(events == [true, false, true])
-        #expect(window.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(!window.collectionBehavior.contains(.moveToActiveSpace))
+
+        // 主窗口打开时 ⌘F 请求会递增焦点令牌；关闭后不触发。
+        let beforeToken = monitor.searchFocusToken
+        monitor.requestSearchFocus()
+        #expect(monitor.searchFocusToken == beforeToken + 1)
+        monitor.mainWindowDidClose()
+        monitor.requestSearchFocus()
+        #expect(monitor.searchFocusToken == beforeToken + 1)
     }
 }

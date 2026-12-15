@@ -13,11 +13,139 @@ struct ProcessDetail: Equatable, Sendable {
     let userName: String?
     let architecture: String?
     let startedAt: Date?
+    let startMicros: Int64?
     let threadCount: Int32?
     let cpuTimeSeconds: TimeInterval?
     let diskReadBytes: UInt64?
     let diskWriteBytes: UInt64?
     let permissionLimited: Bool
+    let canTerminate: Bool
+    let terminationBlockReason: String?
+}
+
+enum ProcessTerminationMode: Equatable, Sendable {
+    case graceful
+    case force
+}
+
+struct ProcessTerminationTarget: Equatable, Sendable {
+    let pid: Int32
+    let name: String
+    let expectedStartMicros: Int64?
+}
+
+enum ProcessTerminationResult: Equatable, Sendable {
+    case signalSent(ProcessTerminationMode)
+    case alreadyExited
+    case permissionDenied
+    case protectedProcess(String)
+    case failed(String)
+}
+
+struct ProcessTerminator: Sendable {
+    typealias SignalSender = @Sendable (Int32, Int32) -> Int32
+    typealias StartMicrosReader = @Sendable (Int32) -> Int64?
+    typealias AppTerminator = @MainActor @Sendable (Int32) -> Bool
+
+    private let currentPID: Int32
+    private let signalSender: SignalSender
+    private let startMicrosReader: StartMicrosReader
+    private let appTerminator: AppTerminator
+
+    init(
+        currentPID: Int32 = getpid(),
+        signalSender: @escaping SignalSender = { pid, sig in
+            Darwin.kill(pid, sig) == 0 ? 0 : errno
+        },
+        startMicrosReader: @escaping StartMicrosReader = ProcessInspector.readStartMicros(pid:),
+        appTerminator: @escaping AppTerminator = { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                app.activationPolicy == .regular
+            else { return false }
+            return app.terminate()
+        }
+    ) {
+        self.currentPID = currentPID
+        self.signalSender = signalSender
+        self.startMicrosReader = startMicrosReader
+        self.appTerminator = appTerminator
+    }
+
+    static let live = ProcessTerminator()
+
+    func eligibility(pid: Int32) -> (allowed: Bool, reason: String?) {
+        if pid <= 1 {
+            return (false, "系统核心进程不可结束")
+        }
+        if pid == currentPID {
+            return (false, "不能在此结束 MacTask 自身，请按 ⌘Q 退出")
+        }
+        let code = signalSender(pid, 0)
+        if code == 0 {
+            return (true, nil)
+        }
+        switch code {
+        case EPERM:
+            return (false, "权限不足，无法结束系统或其他用户的进程")
+        case ESRCH:
+            return (false, "该进程已退出")
+        default:
+            return (false, "当前无法操作该进程（错误码 \(code)）")
+        }
+    }
+
+    func isAlive(pid: Int32, expectedStartMicros: Int64?) -> Bool {
+        guard pid > 1 else { return false }
+        let code = signalSender(pid, 0)
+        guard code == 0 || code == EPERM else { return false }
+        if let expectedStartMicros, let liveStart = startMicrosReader(pid), liveStart != expectedStartMicros {
+            return false
+        }
+        return true
+    }
+
+    @MainActor
+    func terminate(_ target: ProcessTerminationTarget, mode: ProcessTerminationMode) -> ProcessTerminationResult {
+        if target.pid <= 1 {
+            return .protectedProcess("系统核心进程不可结束")
+        }
+        if target.pid == currentPID {
+            return .protectedProcess("不能在此结束 MacTask 自身，请按 ⌘Q 退出")
+        }
+
+        // 先做存在性与权限校验，再核对启动时间戳避免 PID 复用误杀。
+        let probeCode = signalSender(target.pid, 0)
+        if probeCode == ESRCH { return .alreadyExited }
+        if probeCode == EPERM { return .permissionDenied }
+        if probeCode != 0 {
+            return .failed(String(cString: strerror(probeCode)))
+        }
+
+        if let expected = target.expectedStartMicros,
+            let currentStart = startMicrosReader(target.pid),
+            currentStart != expected
+        {
+            return .alreadyExited
+        }
+
+        if mode == .graceful, appTerminator(target.pid) {
+            return .signalSent(.graceful)
+        }
+
+        let signal: Int32 = mode == .force ? SIGKILL : SIGTERM
+        let code = signalSender(target.pid, signal)
+        if code == 0 {
+            return .signalSent(mode)
+        }
+        switch code {
+        case ESRCH:
+            return .alreadyExited
+        case EPERM:
+            return .permissionDenied
+        default:
+            return .failed(String(cString: strerror(code)))
+        }
+    }
 }
 
 struct StorageDetail: Equatable, Sendable {
@@ -122,6 +250,10 @@ enum ProcessInspector {
             bsdOK && bsdInfo.pbi_start_tvsec > 0
             ? Date(timeIntervalSince1970: TimeInterval(bsdInfo.pbi_start_tvsec))
             : nil
+        let startMicros: Int64? =
+            bsdOK && bsdInfo.pbi_start_tvsec > 0
+            ? Int64(bsdInfo.pbi_start_tvsec) * 1_000_000 + Int64(bsdInfo.pbi_start_tvusec)
+            : nil
 
         var taskInfo = proc_taskinfo()
         let taskOK =
@@ -142,6 +274,7 @@ enum ProcessInspector {
         let commandLine = readCommandLine(pid: pid)
         let architecture = detectArchitecture(pid: pid)
         let permissionLimited = executablePath == nil && !rusageOK && !taskOK
+        let eligibility = ProcessTerminator.live.eligibility(pid: pid)
 
         return ProcessDetail(
             pid: pid,
@@ -154,12 +287,24 @@ enum ProcessInspector {
             userName: userName,
             architecture: architecture,
             startedAt: startedAt,
+            startMicros: startMicros,
             threadCount: threadCount,
             cpuTimeSeconds: cpuTimeSeconds,
             diskReadBytes: diskReadBytes,
             diskWriteBytes: diskWriteBytes,
-            permissionLimited: permissionLimited
+            permissionLimited: permissionLimited,
+            canTerminate: eligibility.allowed,
+            terminationBlockReason: eligibility.reason
         )
+    }
+
+    static func readStartMicros(pid: Int32) -> Int64? {
+        var bsdInfo = proc_bsdinfo()
+        let ok =
+            proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(MemoryLayout<proc_bsdinfo>.size))
+            == Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard ok, bsdInfo.pbi_start_tvsec > 0 else { return nil }
+        return Int64(bsdInfo.pbi_start_tvsec) * 1_000_000 + Int64(bsdInfo.pbi_start_tvusec)
     }
 
     static func lookupUserName(uid: uid_t) -> String? {

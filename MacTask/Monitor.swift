@@ -45,16 +45,21 @@ final class Monitor: NSObject {
     weak var mainWindow: NSWindow?
     private(set) var isMainWindowOpen = false
     private(set) var mainVisible = false
+    private(set) var isReclaimingMemory = false
+    private(set) var searchFocusToken = 0
     var openMainWindow: (() -> Void)?
     var onStatusChange: ((StatusReading) -> Void)?
     var onDockVisibilityChange: ((Bool) -> Void)?
     private let sampler = SystemSampler()
+    private let mainOcclusionGrace: Duration
     private var visible: Set<Surface> = []
     private var sleeping = false
     private var polling: Task<Void, Never>?
+    private var mainHideTask: Task<Void, Never>?
     private var statusPolling: Task<Void, Never>?
 
-    override init() {
+    init(mainOcclusionGrace: Duration = .seconds(15)) {
+        self.mainOcclusionGrace = mainOcclusionGrace
         super.init()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(
@@ -67,7 +72,35 @@ final class Monitor: NSObject {
     @objc private func didWake() { setSleeping(false) }
 
     func setVisible(_ surface: Surface, _ shown: Bool) {
-        if shown {
+        if surface == .main {
+            if shown {
+                mainHideTask?.cancel()
+                mainHideTask = nil
+                visible.insert(.main)
+            } else if !isMainWindowOpen || sleeping || mainOcclusionGrace == .zero {
+                mainHideTask?.cancel()
+                mainHideTask = nil
+                visible.remove(.main)
+            } else {
+                // 主窗口仍开着、仅被全屏或其他窗口临时遮挡时延后 15 秒再暂停采样，短时切屏回来无缝衔接。
+                if mainHideTask == nil, visible.contains(.main) {
+                    let grace = mainOcclusionGrace
+                    mainHideTask = Task { @MainActor [weak self] in
+                        do {
+                            try await Task.sleep(for: grace)
+                        } catch {
+                            return
+                        }
+                        guard let self else { return }
+                        self.mainHideTask = nil
+                        self.visible.remove(.main)
+                        self.mainVisible = false
+                        self.updatePolling()
+                    }
+                }
+                return
+            }
+        } else if shown {
             visible.insert(surface)
         } else {
             visible.remove(surface)
@@ -79,21 +112,28 @@ final class Monitor: NSObject {
     func setSleeping(_ value: Bool) {
         guard sleeping != value else { return }
         sleeping = value
-        mainVisible = visible.contains(.main) && !sleeping
         if sleeping {
+            mainHideTask?.cancel()
+            mainHideTask = nil
             statusPolling?.cancel()
             statusPolling = nil
+            polling?.cancel()
+            polling = nil
+            snapshot = Snapshot()
+            history = []
             updateStatus(StatusReading())
         } else {
             startStatusPolling()
         }
+        mainVisible = visible.contains(.main) && !sleeping
         updatePolling()
     }
 
     func mainWindowDidOpen(_ window: NSWindow?) {
         if let window {
             mainWindow = window
-            window.collectionBehavior.insert(.moveToActiveSpace)
+            // 不常驻 .moveToActiveSpace，避免从全屏切回桌面时 macOS 丢失原窗口 Z 序把它压到其他窗口后面。
+            window.collectionBehavior.remove(.moveToActiveSpace)
         }
         guard !isMainWindowOpen else { return }
         isMainWindowOpen = true
@@ -101,9 +141,10 @@ final class Monitor: NSObject {
     }
 
     func mainWindowDidClose() {
-        setVisible(.main, false)
-        guard isMainWindowOpen else { return }
+        let wasOpen = isMainWindowOpen
         isMainWindowOpen = false
+        setVisible(.main, false)
+        guard wasOpen else { return }
         onDockVisibilityChange?(false)
     }
 
@@ -113,13 +154,23 @@ final class Monitor: NSObject {
         if let openMainWindow {
             openMainWindow()
         }
+        let movedAcrossSpace: Bool
+        if let window = mainWindow, !window.isOnActiveSpace {
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            movedAcrossSpace = true
+        } else {
+            movedAcrossSpace = false
+        }
         NSApp.activate(ignoringOtherApps: true)
         mainWindow?.makeKeyAndOrderFront(nil)
-        // 从 .accessory 切回 .regular 时补一次下一轮 RunLoop 激活，确保主窗口稳定置顶。
+        // 从 .accessory 切回 .regular 时补一次下一轮 RunLoop 激活；跨桌面唤起后及时移除 .moveToActiveSpace 保留桌面 Z 序。
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isMainWindowOpen else { return }
             NSApp.activate(ignoringOtherApps: true)
             self.mainWindow?.makeKeyAndOrderFront(nil)
+            if movedAcrossSpace {
+                self.mainWindow?.collectionBehavior.remove(.moveToActiveSpace)
+            }
         }
     }
 
@@ -157,14 +208,22 @@ final class Monitor: NSObject {
             return
         }
         guard polling == nil else { return }
-        snapshot = Snapshot()
-        history = []
+        let preserveExistingRows = !snapshot.rows.isEmpty
+        if !preserveExistingRows {
+            snapshot = Snapshot()
+            history = []
+        }
         polling = Task {
             var first = true
             while !Task.isCancelled {
                 let next = await sampler.sample(reset: first)
                 guard !Task.isCancelled else { return }
-                apply(next)
+                if first && preserveExistingRows && next.processError == nil {
+                    // 长时间遮挡后恢复首帧仅重建 CPU 基线，保留旧列表避免空白闪屏和排序跳动。
+                    applyWarmup(next)
+                } else {
+                    apply(next)
+                }
                 do {
                     try await Task.sleep(for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 20 : 200))
                 } catch is CancellationError {
@@ -179,8 +238,25 @@ final class Monitor: NSObject {
         }
     }
 
+    private func applyWarmup(_ next: Snapshot) {
+        if !isReclaimingMemory {
+            snapshot.memory = next.memory ?? snapshot.memory
+        }
+        snapshot.disk = next.disk ?? snapshot.disk
+        snapshot.warnings = next.warnings
+        snapshot.timestamp = next.timestamp
+    }
+
     func apply(_ next: Snapshot) {
-        snapshot = next
+        if isReclaimingMemory {
+            // 内存回收期间临时缓冲会短暂拉高本进程占用，冻结内存数字与进程列表避免误报抖动。
+            var stabilized = next
+            stabilized.memory = snapshot.memory ?? next.memory
+            stabilized.rows = snapshot.rows.isEmpty ? next.rows : snapshot.rows
+            snapshot = stabilized
+        } else {
+            snapshot = next
+        }
         if let time = next.timestamp, let cpu = next.cpu {
             if let last = history.last, !(0...5).contains(time.timeIntervalSince(last.date)) {
                 history.removeAll()
@@ -191,11 +267,29 @@ final class Monitor: NSObject {
             history.removeAll()
         }
 
-        if let selection, next.processError == nil, !next.rows.contains(where: { $0.id == selection }) {
+        if !isReclaimingMemory, let selection, next.processError == nil,
+            !next.rows.contains(where: { $0.id == selection })
+        {
             self.selection = nil
             reveal = nil
             notice = "所选进程已退出"
         }
+    }
+
+    func setMemoryReclaimActive(_ active: Bool) {
+        isReclaimingMemory = active
+    }
+
+    func applyReclaimedMemory(_ capacity: Capacity?) {
+        isReclaimingMemory = false
+        if let capacity {
+            snapshot.memory = capacity
+        }
+    }
+
+    func requestSearchFocus() {
+        guard isMainWindowOpen || mainWindow?.isVisible == true else { return }
+        searchFocusToken &+= 1
     }
 
     func selectSection(_ next: DashboardSection) {
@@ -228,6 +322,22 @@ final class Monitor: NSObject {
             return
         }
         locate(current)
+    }
+
+    func markProcessTerminated(pid: Int32, expectedStartMicros: Int64?, message: String) {
+        let matches: (ProcessRow) -> Bool = { row in
+            guard row.id.pid == pid else { return false }
+            if let expectedStartMicros { return row.id.start == expectedStartMicros }
+            return true
+        }
+        snapshot.rows.removeAll(where: matches)
+        if let selection, selection.pid == pid,
+            expectedStartMicros == nil || selection.start == expectedStartMicros
+        {
+            self.selection = nil
+            reveal = nil
+        }
+        notice = message
     }
 }
 

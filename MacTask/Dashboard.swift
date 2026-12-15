@@ -18,9 +18,10 @@ struct Dashboard: View {
     let updater: Updater
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var scheme
-    @FocusState private var searching: Bool
+    @State private var searching = false
     @State private var storage = StorageAnalyzer()
     @State private var networkMonitor: ProcessNetworkMonitor?
+    @State private var memoryReclaimer = MemoryReclaimer()
     @State private var hoverRescan = false
     @State private var selectedStorageEntry: StorageEntry?
     @State private var selectedNetworkPID: Int32?
@@ -51,8 +52,6 @@ struct Dashboard: View {
             }
         }
         .background {
-            Button("搜索") { searching = true }
-                .keyboardShortcut("f").opacity(0).accessibilityHidden(true)
             Button("收起详情") { clearCurrentSelection() }
                 .keyboardShortcut(.escape, modifiers: []).opacity(0).accessibilityHidden(true)
         }
@@ -65,6 +64,8 @@ struct Dashboard: View {
         .onDisappear {
             networkMonitor?.stop()
             storage.cancelScan()
+            memoryReclaimer.cancel()
+            monitor.setMemoryReclaimActive(false)
         }
         .onChange(of: monitor.section) { _, next in
             if next != .storage { selectedStorageEntry = nil }
@@ -171,6 +172,7 @@ struct Dashboard: View {
         let headerTint = sectionAccent(for: snapshot)
         return VStack(spacing: 0) {
             detailHeader(snapshot: snapshot, rows: rows, accent: headerTint)
+                .frame(height: 76)
                 .background(
                     LinearGradient(
                         colors: [
@@ -220,16 +222,15 @@ struct Dashboard: View {
                     }
                 }
                 Spacer(minLength: 12)
-                VStack(alignment: .trailing, spacing: 4) {
+                VStack(alignment: .trailing, spacing: 3) {
                     SmoothSparkline(history: monitor.history, gradient: gradient)
-                        .frame(width: 248, height: 42)
+                        .frame(width: 248, height: 32)
                     Text("近 60 秒负载走势")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
 
         case .memory:
             let level = Resource.memory.loadLevel(snapshot)
@@ -239,20 +240,35 @@ struct Dashboard: View {
             HStack(alignment: .center, spacing: 14) {
                 IconBadge(symbol: Resource.memory.symbol, accent: gradient.start, size: 34, iconSize: 15.5)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("物理内存占用")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(Resource.memory.primaryValue(snapshot))
-                            .font(.system(size: 27, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(level == .normal ? .primary : gradient.start)
-                        if let total = Resource.memory.secondaryValue(snapshot) {
-                            Text(total)
-                                .font(.system(size: 14, weight: .medium, design: .rounded))
+                    HStack(spacing: 8) {
+                        Text("物理内存占用")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        memoryReclaimInlineTag(accent: gradient.start)
+                    }
+                    .frame(height: 17, alignment: .leading)
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(Resource.memory.primaryValue(snapshot))
+                                .font(.system(size: 27, weight: .bold, design: .rounded))
                                 .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+                                .foregroundStyle(level == .normal ? .primary : gradient.start)
+                            if let total = Resource.memory.secondaryValue(snapshot) {
+                                Text(total)
+                                    .font(.system(size: 14, weight: .medium, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+
+                        MemoryReclaimControl(
+                            state: memoryReclaimer.state,
+                            accent: gradient.start,
+                            onTrigger: { triggerMemoryReclaim() },
+                            onCancel: { memoryReclaimer.cancel() },
+                            onDismiss: { memoryReclaimer.dismissResult() }
+                        )
                     }
                 }
                 Spacer(minLength: 12)
@@ -260,21 +276,26 @@ struct Dashboard: View {
                     HStack(spacing: 8) {
                         Text(freeText)
                             .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
                             .foregroundStyle(.secondary)
                         Text("·").foregroundStyle(.tertiary)
                         Text("已用 \(ratioText)")
                             .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                             .monospacedDigit()
+                            .contentTransition(.numericText())
                             .foregroundStyle(gradient.start)
                     }
                     Meter(
-                        value: Resource.memory.fraction(snapshot), gradient: gradient, height: 7.5, showTicks: true
+                        value: Resource.memory.fraction(snapshot), gradient: gradient, height: 7.5,
+                        showTicks: true, shimmering: memoryReclaimer.isRunning
                     )
                     .frame(width: 230)
                 }
             }
+            .animation(.easeInOut(duration: 0.32), value: snapshot.memory?.used)
+            .animation(.easeInOut(duration: 0.22), value: memoryReclaimer.state)
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
 
         case .storage:
             let level = Resource.disk.loadLevel(snapshot)
@@ -367,7 +388,6 @@ struct Dashboard: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
 
         case .network:
             let status = monitor.status
@@ -415,7 +435,7 @@ struct Dashboard: View {
 
                 Spacer(minLength: 12)
 
-                VStack(alignment: .trailing, spacing: 6) {
+                VStack(alignment: .trailing, spacing: 5) {
                     if let networkMonitor {
                         HStack(spacing: 2) {
                             ForEach(NetworkScope.allCases, id: \.self) { scope in
@@ -457,7 +477,6 @@ struct Dashboard: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
         }
     }
 
@@ -520,6 +539,7 @@ struct Dashboard: View {
                         virtualTraffic: false,
                         accent: accent,
                         onLocateProcess: nil,
+                        onTerminate: { target, mode in terminateProcess(target, mode: mode) },
                         onClose: { monitor.selection = nil }
                     )
                 }
@@ -564,6 +584,7 @@ struct Dashboard: View {
                             selectedNetworkPID = nil
                             monitor.locate(pid: pid)
                         },
+                        onTerminate: { target, mode in terminateProcess(target, mode: mode) },
                         onClose: { selectedNetworkPID = nil }
                     )
                 }
@@ -577,6 +598,100 @@ struct Dashboard: View {
         case .cpu, .memory: monitor.selection = nil
         case .storage: selectedStorageEntry = nil
         case .network: selectedNetworkPID = nil
+        }
+    }
+
+    private func triggerMemoryReclaim() {
+        memoryReclaimer.start(
+            onStart: {
+                monitor.setMemoryReclaimActive(true)
+            },
+            onComplete: { outcome in
+                monitor.applyReclaimedMemory(outcome?.after.capacity)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func memoryReclaimInlineTag(accent: Color) -> some View {
+        switch memoryReclaimer.state {
+        case .idle:
+            EmptyView()
+        case .running:
+            Text("正在安全整理缓存…")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(accent)
+                .transition(.opacity)
+        case .finished(let outcome):
+            if let summary = outcome.deltaSummary {
+                let tint: Color =
+                    switch outcome.kind {
+                    case .reclaimedUsed, .refreshedCache: Theme.statusGood(for: scheme)
+                    case .skippedHighPressure: .orange
+                    case .alreadyOptimal, .cancelled: .secondary
+                    }
+                Text(summary)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 1.5)
+                    .background(tint.opacity(scheme == .dark ? 0.18 : 0.11), in: Capsule())
+                    .help(outcome.tooltipText)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
+        case .failed(let message):
+            Text(message)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.orange)
+                .transition(.opacity)
+        }
+    }
+
+    private func terminateProcess(_ target: ProcessTerminationTarget, mode: ProcessTerminationMode) {
+        let result = ProcessTerminator.live.terminate(target, mode: mode)
+        switch result {
+        case .signalSent(let sentMode):
+            monitor.notice =
+                sentMode == .force
+                ? "已向 \(target.name) (PID \(target.pid)) 发送强制结束信号"
+                : "已向 \(target.name) (PID \(target.pid)) 发送退出信号"
+            Task {
+                var exited = false
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if !ProcessTerminator.live.isAlive(
+                        pid: target.pid, expectedStartMicros: target.expectedStartMicros)
+                    {
+                        exited = true
+                        break
+                    }
+                }
+                if exited {
+                    if selectedNetworkPID == target.pid { selectedNetworkPID = nil }
+                    let doneText =
+                        sentMode == .force
+                        ? "已强制结束 \(target.name) (PID \(target.pid))"
+                        : "已结束 \(target.name) (PID \(target.pid))"
+                    monitor.markProcessTerminated(
+                        pid: target.pid, expectedStartMicros: target.expectedStartMicros, message: doneText)
+                    refreshInspector()
+                } else if sentMode == .graceful {
+                    monitor.notice = "已请求退出 \(target.name) (PID \(target.pid))；若无响应可选择强制结束"
+                }
+            }
+        case .alreadyExited:
+            if selectedNetworkPID == target.pid { selectedNetworkPID = nil }
+            monitor.markProcessTerminated(
+                pid: target.pid, expectedStartMicros: target.expectedStartMicros,
+                message: "\(target.name) (PID \(target.pid)) 已退出")
+            refreshInspector()
+        case .permissionDenied:
+            monitor.notice = "权限不足，无法结束 \(target.name) (PID \(target.pid))"
+        case .protectedProcess(let reason):
+            monitor.notice = reason
+        case .failed(let reason):
+            monitor.notice = "结束 \(target.name) 失败：\(reason)"
         }
     }
 
@@ -664,51 +779,54 @@ struct Dashboard: View {
     }
 
     private func searchField(accent: Color) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5.5) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(searching ? accent : .secondary)
-            TextField(searchPlaceholder, text: $monitor.query)
-                .font(.system(size: 12.5))
-                .textFieldStyle(.plain)
-                .focused($searching)
-                .onExitCommand {
-                    monitor.query = ""
-                    searching = false
-                }
+            ToolbarSearchInput(
+                text: $monitor.query,
+                isFocused: $searching,
+                placeholder: searchPlaceholder,
+                focusToken: monitor.searchFocusToken
+            )
+            .frame(height: 16)
             if !monitor.query.isEmpty {
                 Button {
                     monitor.query = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索")
             } else if !searching {
                 Text("⌘F")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
                     .background(Theme.wellFill(for: scheme), in: RoundedRectangle(cornerRadius: 4))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
         .background(
             Theme.wellFill(for: scheme),
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(
                     searching ? accent.opacity(0.6) : Theme.subtleSeparator(for: scheme),
-                    lineWidth: searching ? 1.15 : 0.75
+                    lineWidth: searching ? 1.1 : 0.75
                 )
         )
-        .frame(width: 224)
+        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .onTapGesture {
+            monitor.requestSearchFocus()
+        }
+        .frame(width: 220)
     }
 
     private var searchPlaceholder: String {
@@ -934,6 +1052,232 @@ private struct SidebarMetricRow: View {
         case .network:
             let net = Theme.networkAccent(for: scheme)
             return (nil, GradientPair(start: net, end: Theme.downloadColor(for: scheme)), false)
+        }
+    }
+}
+
+private struct MemoryReclaimControl: View {
+    let state: MemoryReclaimer.State
+    let accent: Color
+    let onTrigger: () -> Void
+    let onCancel: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    var body: some View {
+        switch state {
+        case .idle:
+            Button(action: onTrigger) {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("释放内存")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(accent)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 4.5)
+                .background(
+                    accent.opacity(hovered ? (scheme == .dark ? 0.26 : 0.16) : (scheme == .dark ? 0.16 : 0.10)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(accent.opacity(hovered ? 0.44 : 0.24), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help("安全触发内核缓存清理与冷页压缩，无需管理员权限")
+
+        case .running(let progress):
+            Button(action: onCancel) {
+                HStack(spacing: 4.5) {
+                    SpinningReclaimIcon(color: accent)
+                    Text("释放中 \(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                .foregroundStyle(accent)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 4.5)
+                .background(accent.opacity(scheme == .dark ? 0.20 : 0.13), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(accent.opacity(0.42), lineWidth: 0.85)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("点击取消当前内存释放")
+
+        case .finished(let outcome):
+            let style = resultStyle(for: outcome.kind)
+            Button(action: onDismiss) {
+                HStack(spacing: 4.5) {
+                    Image(systemName: style.symbol)
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(outcome.pillText)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(style.tint)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 4.5)
+                .background(style.tint.opacity(scheme == .dark ? 0.18 : 0.11), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(style.tint.opacity(0.34), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(outcome.tooltipText)
+
+        case .failed(let message):
+            Button(action: onDismiss) {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(message)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 4.5)
+                .background(Color.orange.opacity(scheme == .dark ? 0.18 : 0.11), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.orange.opacity(0.34), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("点击关闭提示")
+        }
+    }
+
+    private func resultStyle(for kind: MemoryReclaimOutcome.Kind) -> (symbol: String, tint: Color) {
+        switch kind {
+        case .reclaimedUsed, .refreshedCache:
+            return ("checkmark.circle.fill", Theme.statusGood(for: scheme))
+        case .alreadyOptimal, .cancelled:
+            return ("checkmark.circle", .secondary)
+        case .skippedHighPressure:
+            return ("exclamationmark.triangle.fill", .orange)
+        }
+    }
+}
+
+private struct SpinningReclaimIcon: View {
+    let color: Color
+    @State private var rotating = false
+
+    var body: some View {
+        Image(systemName: "arrow.triangle.2.circlepath")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(color)
+            .rotationEffect(.degrees(rotating ? 360 : 0))
+            .onAppear {
+                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                    rotating = true
+                }
+            }
+    }
+}
+
+// NSToolbar 宿主视图与窗口 contentView 分属不同 AppKit 响应链，用原生 NSTextField 确保 ⌘F 跨视图稳定聚焦。
+private final class FocusAwareTextField: NSTextField {
+    var onFocusChange: ((Bool) -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocusChange?(true) }
+        return accepted
+    }
+}
+
+private struct ToolbarSearchInput: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let placeholder: String
+    let focusToken: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> FocusAwareTextField {
+        let field = FocusAwareTextField(string: text)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 12)
+        field.placeholderString = placeholder
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.delegate = context.coordinator
+        let coordinator = context.coordinator
+        field.onFocusChange = { focused in
+            coordinator.parent.isFocused = focused
+        }
+        coordinator.lastFocusToken = focusToken
+        return field
+    }
+
+    func updateNSView(_ field: FocusAwareTextField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        if field.placeholderString != placeholder {
+            field.placeholderString = placeholder
+        }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            DispatchQueue.main.async {
+                guard let window = field.window else { return }
+                window.makeFirstResponder(field)
+                field.currentEditor()?.selectAll(nil)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: ToolbarSearchInput
+        var lastFocusToken = 0
+
+        init(parent: ToolbarSearchInput) {
+            self.parent = parent
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            parent.isFocused = true
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            parent.isFocused = false
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.text = ""
+                if let field = control as? NSTextField {
+                    field.stringValue = ""
+                }
+                control.window?.makeFirstResponder(nil)
+                parent.isFocused = false
+                return true
+            }
+            return false
         }
     }
 }
