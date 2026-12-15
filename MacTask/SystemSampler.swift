@@ -64,11 +64,11 @@ actor SystemSampler {
             } catch {
                 disk = nil
                 lastDiskRead = nil
-                result.warnings.append("启动盘读取失败（\(error.localizedDescription)）")
+                result.warnings.append("存储读取失败（\(error.localizedDescription)）")
             }
         }
         result.disk = disk
-        if disk == nil && lastDiskRead != nil { result.warnings.append("启动盘容量不可用") }
+        if disk == nil && lastDiskRead != nil { result.warnings.append("存储容量不可用") }
 
         do {
             try readProcesses(into: &result)

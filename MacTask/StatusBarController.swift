@@ -206,11 +206,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         container.blendingMode = .behindWindow
         container.state = .active
         container.wantsLayer = true
-        container.layer?.cornerRadius = 12
+        container.layer?.cornerRadius = 15
+        container.layer?.cornerCurve = .continuous
         container.layer?.masksToBounds = true
         container.layer?.borderWidth = 0.75
         container.effectiveAppearance.performAsCurrentDrawingAppearance {
-            container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
         container.addSubview(hosting.view)
         NSLayoutConstraint.activate([
@@ -225,7 +226,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         container.layoutSubtreeIfNeeded()
         let initialSize = hosting.view.fittingSize
         let size = NSSize(
-            width: max(340, initialSize.width),
+            width: max(356, initialSize.width),
             height: max(200, initialSize.height)
         )
         let menuHeight = NSStatusBar.system.thickness

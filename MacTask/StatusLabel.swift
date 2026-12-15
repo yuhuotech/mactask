@@ -170,36 +170,134 @@ struct StatusReading: Sendable {
 struct NetworkRates: View {
     let monitor: Monitor
     let compact: Bool
+    var isActive: Bool = false
+
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let status = monitor.status
-        let layout = compact ? AnyLayout(HStackLayout(spacing: 18)) : AnyLayout(VStackLayout(spacing: 9))
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "network").foregroundStyle(.indigo)
-                Text("实时网速").fontWeight(.medium)
-            }
-            if let error = status.networkError {
-                Label("网速不可用", systemImage: "exclamationmark.triangle").help(error)
-            } else {
-                layout {
-                    rate("上行", symbol: "arrow.up", color: .orange, value: status.upload)
-                    rate("下行", symbol: "arrow.down", color: .blue, value: status.download)
+        let upColor = Theme.uploadColor(for: scheme)
+        let downColor = Theme.downloadColor(for: scheme)
+        let netAccent = Theme.networkAccent(for: scheme)
+
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            HStack(spacing: 7) {
+                IconBadge(
+                    symbol: "arrow.up.arrow.down",
+                    accent: netAccent,
+                    size: compact ? 20 : 24,
+                    iconSize: compact ? 10 : 11.5
+                )
+                Text("实时网速")
+                    .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                if isActive && !compact {
+                    MetricPillBadge(text: "当前视图", accent: netAccent)
+                } else if status.networkError == nil {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(
+                                (status.speed.map { $0.upload + $0.download > 0 } == true)
+                                    ? Theme.statusGood(for: scheme)
+                                    : Color.secondary.opacity(0.45)
+                            )
+                            .frame(width: 5.5, height: 5.5)
+                        Text(status.speed == nil ? "采集中" : "在线")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
+            }
+
+            if let error = status.networkError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("网速不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, compact ? 4 : 10)
+                .help(error)
+            } else if compact {
+                HStack(spacing: 8) {
+                    compactPod(title: "上行", symbol: "arrow.up", color: upColor, value: status.upload)
+                    compactPod(title: "下行", symbol: "arrow.down", color: downColor, value: status.download)
+                }
+            } else {
+                VStack(spacing: 7) {
+                    dashboardPod(title: "上行", symbol: "arrow.up", color: upColor, value: status.upload)
+                    dashboardPod(title: "下行", symbol: "arrow.down", color: downColor, value: status.download)
+                }
+                .frame(maxHeight: .infinity, alignment: .bottom)
             }
         }
     }
 
-    private func rate(_ title: String, symbol: String, color: Color, value: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol).foregroundStyle(color).fontWeight(.semibold)
-            Text(title).foregroundStyle(.secondary)
-            Spacer(minLength: 2)
-            Text(value)
-                .font(.system(size: compact ? 14 : 17, weight: .semibold, design: .rounded))
-                .monospacedDigit().minimumScaleFactor(0.75)
+    private func compactPod(title: String, symbol: String, color: Color, value: String) -> some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(color.opacity(scheme == .dark ? 0.2 : 0.13))
+                .frame(width: 22, height: 22)
+                .overlay {
+                    Image(systemName: symbol)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(color)
+                }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+            Spacer(minLength: 0)
         }
-        .lineLimit(1)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(Theme.wellFill(for: scheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Theme.subtleSeparator(for: scheme), lineWidth: 0.5)
+        )
+        .accessibilityElement(children: .combine)
+    }
+
+    private func dashboardPod(title: String, symbol: String, color: Color, value: String) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(color.opacity(scheme == .dark ? 0.22 : 0.13))
+                .frame(width: 20, height: 20)
+                .overlay {
+                    Image(systemName: symbol)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(color)
+                }
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.system(size: 15, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6.5)
+        .background(Theme.wellFill(for: scheme), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Theme.subtleSeparator(for: scheme), lineWidth: 0.5)
+        )
         .accessibilityElement(children: .combine)
     }
 }

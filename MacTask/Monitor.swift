@@ -1,6 +1,28 @@
 import AppKit
 import SwiftUI
 
+enum DashboardSection: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case cpu = "CPU"
+    case memory = "内存"
+    case storage = "存储"
+    case network = "实时网速"
+
+    var id: Self { self }
+
+    var symbol: String {
+        switch self {
+        case .cpu: "cpu.fill"
+        case .memory: "memorychip.fill"
+        case .storage: "internaldrive.fill"
+        case .network: "arrow.up.arrow.down"
+        }
+    }
+
+    var isProcessList: Bool {
+        self == .cpu || self == .memory
+    }
+}
+
 struct CPUPoint {
     let date: Date
     let value: Double
@@ -16,11 +38,13 @@ final class Monitor: NSObject {
     private(set) var history: [CPUPoint] = []
     var query = ""
     var order = ProcessOrder()
+    var section: DashboardSection = .cpu
     var selection: ProcessID?
     var reveal: ProcessID?
     var notice: String?
     weak var mainWindow: NSWindow?
     private(set) var isMainWindowOpen = false
+    private(set) var mainVisible = false
     var openMainWindow: (() -> Void)?
     var onStatusChange: ((StatusReading) -> Void)?
     var onDockVisibilityChange: ((Bool) -> Void)?
@@ -48,12 +72,14 @@ final class Monitor: NSObject {
         } else {
             visible.remove(surface)
         }
+        mainVisible = visible.contains(.main) && !sleeping
         updatePolling()
     }
 
     func setSleeping(_ value: Bool) {
         guard sleeping != value else { return }
         sleeping = value
+        mainVisible = visible.contains(.main) && !sleeping
         if sleeping {
             statusPolling?.cancel()
             statusPolling = nil
@@ -172,15 +198,36 @@ final class Monitor: NSObject {
         }
     }
 
+    func selectSection(_ next: DashboardSection) {
+        section = next
+        switch next {
+        case .cpu:
+            order = ProcessOrder()
+        case .memory:
+            order = ProcessOrder(column: .memory)
+        case .storage, .network:
+            break
+        }
+    }
+
     func locate(_ row: ProcessRow) {
         guard let current = snapshot.rows.first(where: { $0.id == row.id }) else {
             notice = snapshot.processError ?? "该进程已退出"
             return
         }
+        if !section.isProcessList { section = .cpu }
         if !current.matches(query.trimmingCharacters(in: .whitespacesAndNewlines)) { query = "" }
         notice = nil
         selection = row.id
         reveal = row.id
+    }
+
+    func locate(pid: Int32) {
+        guard let current = snapshot.rows.first(where: { $0.id.pid == pid }) else {
+            notice = snapshot.processError ?? "该进程已退出"
+            return
+        }
+        locate(current)
     }
 }
 

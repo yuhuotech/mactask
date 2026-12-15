@@ -1,5 +1,6 @@
 import AppKit
 import ServiceManagement
+import SwiftUI
 import Testing
 
 @testable import MacTask
@@ -379,5 +380,117 @@ struct StatusTests {
         #expect(updatedTitles == ["打开主窗口", "更新至 v9.9.9 并重启", "开机自动启动", "打开登录项设置…", "退出 MacTask"])
         #expect(updatedMenu.items.first { $0.title == "开机自动启动" }?.state == .on)
         controller.menuDidClose(updatedMenu)
+    }
+
+    @Test func themeLoadLevelsPaletteAndSparklineMath() {
+        // LoadLevel threshold classification for resource ratio and per-process CPU.
+        #expect(LoadLevel.forRatio(nil) == .normal)
+        #expect(LoadLevel.forRatio(0.65, resource: .cpu) == .normal)
+        #expect(LoadLevel.forRatio(0.75, resource: .cpu) == .elevated)
+        #expect(LoadLevel.forRatio(0.90, resource: .cpu) == .critical)
+        #expect(LoadLevel.forRatio(0.85, resource: .disk) == .normal)
+        #expect(LoadLevel.forRatio(0.90, resource: .disk) == .elevated)
+        #expect(LoadLevel.forRatio(0.95, resource: .disk) == .critical)
+        #expect(LoadLevel.normal.label == "状态正常")
+        #expect(LoadLevel.elevated.label == "负载偏高")
+        #expect(LoadLevel.critical.label == "负载过高")
+        #expect(LoadLevel.forProcessCPU(nil) == .normal)
+        #expect(LoadLevel.forProcessCPU(12) == .normal)
+        #expect(LoadLevel.forProcessCPU(35) == .elevated)
+        #expect(LoadLevel.forProcessCPU(80) == .critical)
+
+        // Adaptive light/dark palette coverage across all resources and load levels.
+        for scheme in [ColorScheme.light, .dark] {
+            for resource in Resource.allCases {
+                for level in [LoadLevel.normal, .elevated, .critical] {
+                    let pair = Theme.metricGradient(resource, level: level, scheme: scheme)
+                    _ = pair.linear
+                    _ = pair.ring
+                    #expect(Theme.metricAccent(resource, level: level, scheme: scheme) == pair.start)
+                }
+            }
+            _ = Theme.uploadColor(for: scheme)
+            _ = Theme.downloadColor(for: scheme)
+            _ = Theme.networkAccent(for: scheme)
+            _ = Theme.statusGood(for: scheme)
+            _ = Theme.windowCanvas(for: scheme)
+            _ = Theme.cardFill(for: scheme)
+            _ = Theme.popoverCardFill(for: scheme)
+            _ = Theme.wellFill(for: scheme)
+            _ = Theme.hoverFill(for: scheme)
+            _ = Theme.sidebarSelectionFill(for: scheme)
+            _ = Theme.sidebarSelectionStroke(for: scheme)
+            _ = Theme.trackFill(for: scheme)
+            _ = Theme.cardStroke(for: scheme)
+            _ = Theme.cardShadow(for: scheme)
+            _ = Theme.subtleSeparator(for: scheme)
+            #expect(Theme.processCPUAccent(for: nil, scheme: scheme) == nil)
+            #expect(Theme.processCPUAccent(for: 3.2, scheme: scheme) == nil)
+            #expect(Theme.processCPUAccent(for: 12, scheme: scheme) != nil)
+            #expect(Theme.processCPUAccent(for: 55, scheme: scheme) != nil)
+            #expect(Theme.processCPUAccent(for: 92, scheme: scheme) != nil)
+        }
+        #expect(Theme.processCPUNSColor(for: nil) == nil)
+        #expect(Theme.processCPUNSColor(for: 4.9) == nil)
+        #expect(Theme.processCPUNSColor(for: 15) == NSColor.systemBlue)
+        #expect(Theme.processCPUNSColor(for: 50) == NSColor.systemOrange)
+        #expect(Theme.processCPUNSColor(for: 95) == NSColor.systemRed)
+
+        // Sparkline point projection and smooth Bezier path generation.
+        let now = Date(timeIntervalSince1970: 1000)
+        #expect(SparklineMath.points(from: [], in: CGSize(width: 120, height: 40)).isEmpty)
+        #expect(
+            SparklineMath.points(from: [CPUPoint(date: now, value: 20)], in: CGSize(width: 120, height: 40))
+                .isEmpty)
+        #expect(SparklineMath.smoothPath(through: []).isEmpty)
+
+        let twoPoints = SparklineMath.points(
+            from: [
+                CPUPoint(date: now.addingTimeInterval(-30), value: 0),
+                CPUPoint(date: now, value: 100),
+            ],
+            in: CGSize(width: 120, height: 40),
+            insetX: 6,
+            insetY: 4
+        )
+        #expect(twoPoints.count == 2)
+        #expect(twoPoints[0].x == 60)
+        #expect(twoPoints[0].y == 36)
+        #expect(twoPoints[1].x == 114)
+        #expect(twoPoints[1].y == 4)
+        #expect(!SparklineMath.smoothPath(through: twoPoints).isEmpty)
+
+        let multiPoints = SparklineMath.points(
+            from: [
+                CPUPoint(date: now.addingTimeInterval(-60), value: 10),
+                CPUPoint(date: now.addingTimeInterval(-30), value: 50),
+                CPUPoint(date: now, value: 80),
+            ],
+            in: CGSize(width: 120, height: 40),
+            insetY: 4
+        )
+        #expect(multiPoints.count == 3)
+        #expect(!SparklineMath.smoothPath(through: multiPoints).isEmpty)
+
+        // Resource formatted KPI & ring helpers.
+        var snapshot = Snapshot()
+        snapshot.cpu = 24.6
+        snapshot.memory = Capacity(used: 16 * 1_073_741_824, total: 32 * 1_073_741_824)
+        snapshot.disk = Capacity(used: 400_000_000_000, total: 1_000_000_000_000)
+        #expect(Resource.cpu.primaryValue(snapshot) == "24.6%")
+        #expect(Resource.cpu.secondaryValue(snapshot) == nil)
+        #expect(Resource.cpu.ringCenterText(snapshot) == "25%")
+        #expect(Resource.memory.primaryValue(snapshot) == "16.0 GB")
+        #expect(Resource.memory.secondaryValue(snapshot) == "/ 32.0 GB")
+        #expect(Resource.memory.ringCenterText(snapshot) == "50%")
+        #expect(Resource.memory.compactSubtitle(snapshot) == "16.0 GB")
+        #expect(Resource.disk.ringCenterText(snapshot) == "40%")
+        #expect(Resource.disk.compactSubtitle(snapshot).hasPrefix("剩 "))
+        #expect(Resource.cpu.loadLevel(snapshot) == .normal)
+        #expect(UInt64(500_000_000).compactDiskSize == "500 MB")
+        #expect(UInt64(42_800_000_000).compactDiskSize == "42.8 GB")
+        #expect(UInt64(796_090_000_000).compactDiskSize == "796 GB")
+        #expect(UInt64(1_000_000_000_000).compactDiskSize == "1 TB")
+        #expect(UInt64(1_520_000_000_000).compactDiskSize == "1.52 TB")
     }
 }

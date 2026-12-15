@@ -72,7 +72,8 @@ struct MonitorTests {
         #expect(try #require(first.disk).total > 0)
         let initial = try #require(first.rows.first { $0.id.pid == getpid() })
         #expect(try #require(initial.memory) > 0)
-        try await Task.sleep(for: .milliseconds(300))
+        // XNU 对非特权进程的 host_statistics(HOST_CPU_LOAD_INFO) 存在 1 秒缓存窗口，需跨窗口采样。
+        try await Task.sleep(for: .milliseconds(1100))
         let next = await sampler.sample(reset: false)
         let load = try #require(next.cpu)
         #expect((0...100).contains(load))

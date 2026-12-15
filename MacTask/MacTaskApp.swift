@@ -76,7 +76,8 @@ struct MacTaskApp: App {
                     delegate.attach(monitor: monitor, updater: updater, loginItem: loginItem)
                 }
         }
-        .defaultSize(width: 900, height: 600)
+        .defaultSize(width: 980, height: 640)
+        .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
