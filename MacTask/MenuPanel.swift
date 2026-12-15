@@ -13,54 +13,33 @@ struct MenuPanel: View {
 
     var body: some View {
         let snapshot = monitor.snapshot
-        let chromeFill =
-            scheme == .dark ? Color(hex: 0x20242D, opacity: 0.86) : Color(hex: 0xFFFFFF, opacity: 0.78)
-        let bodyFill =
-            scheme == .dark ? Color(hex: 0x13161C, opacity: 0.86) : Color(hex: 0xEBEEF4, opacity: 0.88)
-
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 10) {
             header
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(chromeFill)
-
             Rectangle()
                 .fill(Theme.subtleSeparator(for: scheme))
                 .frame(height: 0.75)
-
-            VStack(alignment: .leading, spacing: 9) {
-                heroResources(snapshot: snapshot)
-                Button {
-                    monitor.selectSection(.network)
-                    onOpenMain()
-                } label: {
-                    NetworkRates(monitor: monitor, compact: true)
-                        .popoverSectionStyle()
-                }
-                .buttonStyle(.plain)
-                .help("在主窗口查看应用实时网速排行")
-                topProcesses(snapshot: snapshot)
-                let criticalWarnings = snapshot.warnings.filter { !$0.contains("进程权限受限") }
-                if !criticalWarnings.isEmpty {
-                    noticeStrip(
-                        text: criticalWarnings.joined(separator: " · "), symbol: "exclamationmark.triangle.fill")
-                }
-                UpdateBanner(updater: updater)
+            heroResources(snapshot: snapshot)
+            Button {
+                monitor.selectSection(.network)
+                onOpenMain()
+            } label: {
+                NetworkRates(monitor: monitor, compact: true)
+                    .popoverSectionStyle()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .background(bodyFill)
-
-            Rectangle()
-                .fill(Theme.subtleSeparator(for: scheme))
-                .frame(height: 0.75)
-
+            .buttonStyle(.plain)
+            .help("在主窗口查看应用实时网速排行")
+            topProcesses(snapshot: snapshot)
+            let criticalWarnings = snapshot.warnings.filter { !$0.contains("进程权限受限") }
+            if !criticalWarnings.isEmpty {
+                noticeStrip(
+                    text: criticalWarnings.joined(separator: " · "), symbol: "exclamationmark.triangle.fill")
+            }
+            UpdateBanner(updater: updater)
             footer
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(chromeFill)
         }
+        .padding(14)
         .frame(width: 356)
+        .background(Theme.windowCanvas(for: scheme).opacity(scheme == .dark ? 0.92 : 0.95))
     }
 
     private var header: some View {
@@ -96,12 +75,13 @@ struct MenuPanel: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(
-                    hoverCheckUpdate ? Theme.hoverFill(for: scheme) : Theme.wellFill(for: scheme),
+                    hoverCheckUpdate
+                        ? Theme.popoverCardFill(for: scheme) : Theme.popoverCardFill(for: scheme).opacity(0.75),
                     in: Capsule()
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(Theme.subtleSeparator(for: scheme), lineWidth: 0.5)
+                        .strokeBorder(Theme.cardStroke(for: scheme), lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)
@@ -223,18 +203,24 @@ struct MenuPanel: View {
                 }
                 .foregroundStyle(primaryAccent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .background(
-                    primaryAccent.opacity(
-                        hoverOpenMain
-                            ? (scheme == .dark ? 0.26 : 0.18)
-                            : (scheme == .dark ? 0.18 : 0.11)
-                    ),
-                    in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                )
+                .padding(.vertical, 7.5)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    primaryAccent.opacity(
+                                        hoverOpenMain
+                                            ? (scheme == .dark ? 0.24 : 0.14)
+                                            : (scheme == .dark ? 0.14 : 0.08)
+                                    )
+                                )
+                        )
+                }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                        .strokeBorder(primaryAccent.opacity(hoverOpenMain ? 0.44 : 0.26), lineWidth: 0.6)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(primaryAccent.opacity(hoverOpenMain ? 0.42 : 0.24), lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)
@@ -251,22 +237,27 @@ struct MenuPanel: View {
                 }
                 .foregroundStyle(hoverQuit ? Color.red : .secondary)
                 .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-                .background(
-                    hoverQuit ? Color.red.opacity(scheme == .dark ? 0.20 : 0.10) : Theme.wellFill(for: scheme),
-                    in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                )
+                .padding(.vertical, 7.5)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(hoverQuit ? Color.red.opacity(scheme == .dark ? 0.18 : 0.09) : .clear)
+                        )
+                }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(
-                            hoverQuit ? Color.red.opacity(0.36) : Theme.subtleSeparator(for: scheme),
-                            lineWidth: 0.6
+                            hoverQuit ? Color.red.opacity(0.34) : Theme.cardStroke(for: scheme),
+                            lineWidth: 0.5
                         )
                 )
             }
             .buttonStyle(.plain)
             .onHover { hoverQuit = $0 }
         }
+        .padding(.top, 2)
     }
 }
 
@@ -308,7 +299,6 @@ private struct MenuRingTile: View {
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Theme.popoverCardFill(for: scheme))
-                .shadow(color: Theme.cardShadow(for: scheme), radius: 2.5, x: 0, y: 1)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -404,7 +394,6 @@ private struct PopoverSectionModifier: ViewModifier {
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Theme.popoverCardFill(for: scheme))
-                    .shadow(color: Theme.cardShadow(for: scheme), radius: 2.5, x: 0, y: 1)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
