@@ -111,7 +111,7 @@ enum Theme {
     }
 
     static func popoverCardFill(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.065) : Color.white.opacity(0.76)
+        scheme == .dark ? Color.white.opacity(0.08) : Color.white.opacity(0.92)
     }
 
     static func wellFill(for scheme: ColorScheme) -> Color {

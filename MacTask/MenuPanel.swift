@@ -26,17 +26,17 @@ struct MenuPanel: View {
             .buttonStyle(.plain)
             .help("在主窗口查看应用实时网速排行")
             topProcesses(snapshot: snapshot)
-            if !snapshot.warnings.isEmpty {
-                noticeStrip(text: snapshot.warnings.joined(separator: " · "), symbol: "info.circle.fill")
-            }
-            if let notice = monitor.notice {
-                noticeStrip(text: notice, symbol: "exclamationmark.circle.fill")
+            let criticalWarnings = snapshot.warnings.filter { !$0.contains("进程权限受限") }
+            if !criticalWarnings.isEmpty {
+                noticeStrip(
+                    text: criticalWarnings.joined(separator: " · "), symbol: "exclamationmark.triangle.fill")
             }
             UpdateBanner(updater: updater)
             footer
         }
         .padding(14)
         .frame(width: 356)
+        .background(Theme.windowCanvas(for: scheme).opacity(scheme == .dark ? 0.80 : 0.86))
     }
 
     private var header: some View {
@@ -69,11 +69,16 @@ struct MenuPanel: View {
                         .font(.system(size: 11, weight: .medium))
                 }
                 .foregroundStyle(hoverCheckUpdate ? .primary : .secondary)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(
-                    hoverCheckUpdate ? Theme.hoverFill(for: scheme) : Theme.wellFill(for: scheme),
+                    hoverCheckUpdate
+                        ? Theme.popoverCardFill(for: scheme) : Theme.popoverCardFill(for: scheme).opacity(0.75),
                     in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Theme.cardStroke(for: scheme), lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)
@@ -169,7 +174,14 @@ struct MenuPanel: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.orange.opacity(scheme == .dark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: 9))
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Theme.popoverCardFill(for: scheme))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.orange.opacity(scheme == .dark ? 0.14 : 0.08))
+                )
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
@@ -188,15 +200,24 @@ struct MenuPanel: View {
                 }
                 .foregroundStyle(primaryAccent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-                .background(
-                    primaryAccent.opacity(
-                        hoverOpenMain ? (scheme == .dark ? 0.24 : 0.16) : (scheme == .dark ? 0.16 : 0.10)),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
+                .padding(.vertical, 7.5)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    primaryAccent.opacity(
+                                        hoverOpenMain
+                                            ? (scheme == .dark ? 0.24 : 0.14)
+                                            : (scheme == .dark ? 0.14 : 0.08)
+                                    )
+                                )
+                        )
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(primaryAccent.opacity(hoverOpenMain ? 0.38 : 0.22), lineWidth: 0.5)
+                        .strokeBorder(primaryAccent.opacity(hoverOpenMain ? 0.42 : 0.24), lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)
@@ -212,16 +233,20 @@ struct MenuPanel: View {
                         .font(.system(size: 12, weight: .medium))
                 }
                 .foregroundStyle(hoverQuit ? Color.red : .secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    hoverQuit ? Color.red.opacity(scheme == .dark ? 0.18 : 0.10) : Theme.wellFill(for: scheme),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                )
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7.5)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(hoverQuit ? Color.red.opacity(scheme == .dark ? 0.18 : 0.09) : .clear)
+                        )
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(
-                            hoverQuit ? Color.red.opacity(0.32) : Theme.subtleSeparator(for: scheme),
+                            hoverQuit ? Color.red.opacity(0.34) : Theme.cardStroke(for: scheme),
                             lineWidth: 0.5
                         )
                 )
@@ -326,9 +351,8 @@ private struct MenuProcessRow: View {
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(pillAccent ?? .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .frame(width: 54, alignment: .trailing)
+                        .frame(width: 52, alignment: .center)
+                        .padding(.vertical, 2.5)
                         .background {
                             if let pillAccent {
                                 Capsule().fill(pillAccent.opacity(scheme == .dark ? 0.18 : 0.11))
