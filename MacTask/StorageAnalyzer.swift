@@ -212,6 +212,57 @@ struct StorageBreadcrumb: Identifiable, Equatable, Sendable {
 enum StorageViewMode: String, CaseIterable, Equatable, Sendable {
     case categories = "分类分布"
     case largeFiles = "大文件排行"
+    case cleanup = "空间清理"
+}
+
+enum LargeFileSizeFilter: String, CaseIterable, Equatable, Sendable {
+    case mb50 = "≥ 50 MB"
+    case mb200 = "≥ 200 MB"
+    case gb1 = "≥ 1 GB"
+
+    var minBytes: UInt64 {
+        switch self {
+        case .mb50: 50 * 1_000_000
+        case .mb200: 200 * 1_000_000
+        case .gb1: 1_000_000_000
+        }
+    }
+}
+
+enum LargeFileTypeFilter: String, CaseIterable, Equatable, Sendable {
+    case all = "全部"
+    case installer = "安装包"
+    case media = "影音"
+    case archive = "压缩/镜像"
+    case stale = "90天未改"
+
+    private static let installerExts: Set<String> = ["dmg", "pkg", "mpkg", "ipsw"]
+    private static let mediaExts: Set<String> = [
+        "mp4", "mov", "mkv", "avi", "m4v", "webm", "wav", "flac", "mp3", "m4a", "aac", "prores", "raw",
+    ]
+    private static let archiveExts: Set<String> = [
+        "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "iso", "img", "sparseimage", "sparsebundle",
+        "qcow2", "vmdk", "vdi",
+    ]
+
+    func matches(_ entry: StorageEntry, now: Date = Date()) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .installer:
+            let ext = URL(fileURLWithPath: entry.path ?? entry.name).pathExtension.lowercased()
+            return Self.installerExts.contains(ext)
+        case .media:
+            let ext = URL(fileURLWithPath: entry.path ?? entry.name).pathExtension.lowercased()
+            return Self.mediaExts.contains(ext)
+        case .archive:
+            let ext = URL(fileURLWithPath: entry.path ?? entry.name).pathExtension.lowercased()
+            return Self.archiveExts.contains(ext)
+        case .stale:
+            guard let modified = entry.modifiedAt else { return false }
+            return now.timeIntervalSince(modified) >= 90 * 86_400
+        }
+    }
 }
 
 enum StorageScanEngine {
@@ -650,6 +701,8 @@ final class StorageAnalyzer {
     private(set) var breadcrumbs: [StorageBreadcrumb] = []
     private(set) var loadingSubfolder = false
     var mode: StorageViewMode = .categories
+    var largeSizeFilter: LargeFileSizeFilter = .mb50
+    var largeTypeFilter: LargeFileTypeFilter = .all
 
     @ObservationIgnored private let specs: [StorageCategorySpec]
     @ObservationIgnored private let breakdownProvider: @Sendable () -> DiskBreakdown?
@@ -851,6 +904,115 @@ final class StorageAnalyzer {
         loadingSubfolder = false
         guard let index = breadcrumbs.firstIndex(where: { $0.id == id }) else { return }
         breadcrumbs = Array(breadcrumbs.prefix(index + 1))
+    }
+
+    func filteredLargeFiles(
+        query: String,
+        sizeFilter: LargeFileSizeFilter? = nil,
+        typeFilter: LargeFileTypeFilter? = nil,
+        now: Date = Date()
+    ) -> [StorageEntry] {
+        let minBytes = (sizeFilter ?? largeSizeFilter).minBytes
+        let type = typeFilter ?? largeTypeFilter
+        return largeFiles.filter { entry in
+            entry.size >= minBytes && type.matches(entry, now: now) && entry.matches(query)
+        }
+    }
+
+    func analyzeDirectory(_ directoryURL: URL) {
+        mode = .categories
+        drillTask?.cancel()
+        breadcrumbs = []
+        loadingSubfolder = true
+        let threshold = self.largeFileThreshold
+        let title = StorageScanEngine.shortDisplayPath(directoryURL.path)
+        let path = directoryURL.path
+        drillTask = Task { [weak self] in
+            let scanned = await Task.detached(priority: .utility) { () -> [StorageEntry]? in
+                var dummyLarge: [StorageEntry] = []
+                var counter = 0
+                do {
+                    let result = try StorageScanEngine.scanDirectoryChildren(
+                        directoryURL,
+                        categoryName: title,
+                        accentHex: 0x0E9F8F,
+                        largeThreshold: threshold,
+                        largeItems: &dummyLarge,
+                        collectLargeFiles: false,
+                        visitedCounter: &counter
+                    )
+                    return result.children
+                } catch {
+                    return nil
+                }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.loadingSubfolder = false
+            if let scanned {
+                self.breadcrumbs = [
+                    StorageBreadcrumb(id: "custom:\(path)", title: title, path: path, items: scanned)
+                ]
+            }
+        }
+    }
+
+    func applyDeletedPaths(_ deletedPaths: Set<String>) {
+        guard !deletedPaths.isEmpty else { return }
+        var normalized = Set<String>()
+        for raw in deletedPaths {
+            let norm = StorageDeleteGuard.normalize(raw)
+            if !norm.isEmpty {
+                normalized.insert(norm)
+                let resolved = StorageDeleteGuard.normalize(
+                    URL(fileURLWithPath: norm).resolvingSymlinksInPath().path)
+                if !resolved.isEmpty { normalized.insert(resolved) }
+            }
+        }
+        func isAffected(_ path: String?) -> Bool {
+            guard let path else { return false }
+            let norm = StorageDeleteGuard.normalize(path)
+            let resolved = StorageDeleteGuard.normalize(
+                URL(fileURLWithPath: norm).resolvingSymlinksInPath().path)
+            for candidate in [norm, resolved] {
+                if normalized.contains(candidate) { return true }
+                if normalized.contains(where: { candidate.hasPrefix($0 + "/") }) { return true }
+            }
+            return false
+        }
+
+        largeFiles.removeAll { isAffected($0.path) }
+        for index in breadcrumbs.indices {
+            let old = breadcrumbs[index]
+            let filtered = old.items.filter { !isAffected($0.path) }
+            if filtered.count != old.items.count {
+                breadcrumbs[index] = StorageBreadcrumb(
+                    id: old.id, title: old.title, path: old.path, items: filtered)
+            }
+        }
+        for index in categories.indices {
+            let cat = categories[index]
+            let removedChildren = cat.children.filter { isAffected($0.path) }
+            if !removedChildren.isEmpty {
+                let removedSize = removedChildren.reduce(UInt64(0)) { $0 &+ $1.size }
+                let remaining = cat.children.filter { !isAffected($0.path) }
+                categories[index] = StorageEntry(
+                    id: cat.id,
+                    name: cat.name,
+                    subtitle: cat.subtitle,
+                    path: cat.path,
+                    size: cat.size > removedSize ? cat.size - removedSize : 0,
+                    isDirectory: cat.isDirectory,
+                    isPackage: cat.isPackage,
+                    modifiedAt: cat.modifiedAt,
+                    categoryName: cat.categoryName,
+                    symbol: cat.symbol,
+                    accentHex: cat.accentHex,
+                    accessDenied: cat.accessDenied,
+                    children: remaining
+                )
+            }
+        }
+        breakdown = breakdownProvider()
     }
 
     func revealInFinder(_ entry: StorageEntry) {

@@ -1,0 +1,351 @@
+import Foundation
+import Testing
+
+@testable import MacTask
+
+struct StorageCleanupTests {
+    @MainActor private func waitUntil(
+        timeout: Duration = .seconds(5), _ condition: () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+    }
+
+    @Test func deleteGuardBlocksProtectedPathsSymlinksCoreCachesAndRunningApps() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("mactask-guard-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let fakeHome = tempRoot.appendingPathComponent("Home")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        // 空路径、系统根、受保护系统前缀均不可删除。
+        #expect(!StorageDeleteGuard.validateDeletion(path: "   ", homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/", homePath: fakeHome.path).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(path: "/System/Library/CoreServices", homePath: fakeHome.path)
+                .isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/usr/bin/ls", homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/Applications", homePath: fakeHome.path).isAllowed)
+
+        // 用户主目录及核心容器目录本身不可删，但其中普通子项允许删除。
+        #expect(!StorageDeleteGuard.validateDeletion(path: fakeHome.path, homePath: fakeHome.path).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(path: fakeHome.path + "/Desktop", homePath: fakeHome.path)
+                .isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(path: fakeHome.path + "/Library/Caches", homePath: fakeHome.path)
+                .isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(path: fakeHome.path + "/.Trash", homePath: fakeHome.path)
+                .isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: fakeHome.path + "/Library/Developer/Xcode/DerivedData", homePath: fakeHome.path
+            ).isAllowed)
+        #expect(
+            StorageDeleteGuard.validateDeletion(path: fakeHome.path + "/Desktop/temp.txt", homePath: fakeHome.path)
+                .isAllowed)
+        #expect(
+            StorageDeleteGuard.validateDeletion(path: fakeHome.path + "/.Trash/old.bin", homePath: fakeHome.path)
+                .isAllowed)
+
+        // 受保护苹果核心同步缓存被拦截，普通应用缓存允许。
+        let birdCache = fakeHome.path + "/Library/Caches/com.apple.bird"
+        let cloudSub = fakeHome.path + "/Library/Caches/CloudKit/sub"
+        let normalCache = fakeHome.path + "/Library/Caches/com.demo.browser"
+        #expect(!StorageDeleteGuard.validateDeletion(path: birdCache, homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: cloudSub, homePath: fakeHome.path).isAllowed)
+        #expect(StorageDeleteGuard.validateDeletion(path: normalCache, homePath: fakeHome.path).isAllowed)
+
+        // 符号链接穿透到系统受保护路径必须被拦截。
+        let linkToSystem = tempRoot.appendingPathComponent("sneaky-link")
+        try fm.createSymbolicLink(at: linkToSystem, withDestinationURL: URL(fileURLWithPath: "/System"))
+        let linkCheck = StorageDeleteGuard.validateDeletion(path: linkToSystem.path, homePath: fakeHome.path)
+        #expect(!linkCheck.isAllowed && linkCheck.reason != nil)
+
+        // 正在运行的 .app 阻止删除；未运行的 .app 允许。
+        let runningApp = "/Applications/RunningDemo.app"
+        let stoppedApp = "/Applications/StoppedDemo.app"
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: runningApp, homePath: fakeHome.path, runningAppPaths: [runningApp]
+            ).isAllowed)
+        #expect(
+            StorageDeleteGuard.validateDeletion(
+                path: stoppedApp, homePath: fakeHome.path, runningAppPaths: [runningApp]
+            ).isAllowed)
+        #expect(StorageDeleteMode.moveToTrash.label == "移入废纸篓")
+        #expect(StorageDeleteMode.deletePermanently.label == "直接彻底删除")
+    }
+
+    @Test func cleanupEngineScansAllSixCategoriesRespectsSafetyAndFDA() throws {
+        let fm = FileManager.default
+        let fakeHome = fm.temporaryDirectory.appendingPathComponent("mactask-cleanhome-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: fakeHome) }
+
+        func writeFile(_ rel: String, bytes: Int) throws -> URL {
+            let url = fakeHome.appendingPathComponent(rel)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0xAB, count: bytes).write(to: url)
+            return url
+        }
+
+        _ = try writeFile(".Trash/deleted.dat", bytes: 40_000)
+        _ = try writeFile("Library/Caches/com.demo.app/cache.bin", bytes: 60_000)
+        _ = try writeFile("Library/Caches/com.apple.bird/protected.db", bytes: 90_000)
+        _ = try writeFile("Library/Caches/Homebrew/curl.bottle.tar.gz", bytes: 80_000)
+        _ = try writeFile("Library/Logs/demo.log", bytes: 20_000)
+        _ = try writeFile("Library/Application Support/CrashReporter/app.ips", bytes: 15_000)
+        _ = try writeFile("Downloads/Installer.dmg", bytes: 120_000)
+        _ = try writeFile("Downloads/keep-me.pdf", bytes: 120_000)
+        _ = try writeFile("Library/Developer/Xcode/DerivedData/Proj-123/index.o", bytes: 70_000)
+        _ = try writeFile("Library/Developer/Xcode/Archives/Release.xcarchive/app", bytes: 110_000)
+        _ = try writeFile(".npm/_cacache/index", bytes: 30_000)
+        _ = try writeFile(".cache/huggingface/weights.bin", bytes: 200_000)
+
+        // 1. 未授完全磁盘访问权限时：受保护分类标记 accessDenied，日志与开发缓存仍可扫描。
+        let noFDA = try StorageCleanupEngine.scanAll(home: fakeHome, hasFullDiskAccess: false)
+        #expect(noFDA.count == 6)
+        #expect(noFDA.first { $0.id == "trash" }?.accessDenied == true)
+        #expect(noFDA.first { $0.id == "user-caches" }?.accessDenied == true)
+        #expect(noFDA.first { $0.id == "installers" }?.accessDenied == true)
+        #expect(noFDA.first { $0.id == "user-logs" }?.items.count == 2)
+
+        // 2. 已授完全磁盘访问权限时：6 组精准归类，保护白名单生效，caution 项默认不勾选。
+        let full = try StorageCleanupEngine.scanAll(home: fakeHome, hasFullDiskAccess: true)
+        let trashCat = try #require(full.first { $0.id == "trash" })
+        #expect(trashCat.items.count == 1 && trashCat.items[0].isTrashContent && trashCat.allSelected)
+
+        let cacheCat = try #require(full.first { $0.id == "user-caches" })
+        #expect(cacheCat.items.map(\.name) == ["com.demo.app"])
+        #expect(!cacheCat.items.contains { $0.name == "com.apple.bird" || $0.name == "Homebrew" })
+
+        let installerCat = try #require(full.first { $0.id == "installers" })
+        #expect(installerCat.items.map(\.name) == ["Installer.dmg"])
+
+        let xcodeCat = try #require(full.first { $0.id == "xcode" })
+        let derived = try #require(xcodeCat.items.first { $0.name == "Proj-123" })
+        let archive = try #require(xcodeCat.items.first { $0.name == "Release.xcarchive" })
+        #expect(derived.selected && derived.safety == .developer)
+        #expect(!archive.selected && archive.safety == .caution)
+        #expect(xcodeCat.partiallySelected)
+
+        let pkgCat = try #require(full.first { $0.id == "pkg-caches" })
+        #expect(pkgCat.items.contains { $0.name.contains("Homebrew") && $0.selected })
+        #expect(pkgCat.items.contains { $0.name.contains("npm") && $0.selected })
+        let hf = try #require(pkgCat.items.first { $0.name.contains("HuggingFace") })
+        #expect(!hf.selected && hf.safety == .caution)
+
+        // LocalSnapshotSummary 解析与实时读取烟雾测试。
+        let parsed = LocalSnapshotSummary.parse(
+            """
+            Snapshots for disk /:
+            com.apple.TimeMachine.2026-12-18-090000.local
+            com.apple.os.update-ABCDEF
+            other line
+            """
+        )
+        #expect(parsed.count == 2)
+        _ = LocalSnapshotSummary.readLive()
+    }
+
+    @MainActor @Test func executorAndCleanerControllerHandleTrashPermanentAndLiveRemoval() async throws {
+        let fm = FileManager.default
+        let rawHome = fm.temporaryDirectory.appendingPathComponent("mactask-exec-\(UUID().uuidString)")
+        try fm.createDirectory(at: rawHome.appendingPathComponent(".Trash"), withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: rawHome.appendingPathComponent("Library/Logs"), withIntermediateDirectories: true)
+        let fakeHome = rawHome.resolvingSymlinksInPath()
+        defer { try? fm.removeItem(at: fakeHome) }
+
+        let trashFile = fakeHome.appendingPathComponent(".Trash/t1.bin")
+        let logFile = fakeHome.appendingPathComponent("Library/Logs/a.log")
+        let lockedLog = fakeHome.appendingPathComponent("Library/Logs/locked.log")
+        try Data(repeating: 1, count: 16_384).write(to: trashFile)
+        try Data(repeating: 2, count: 32_768).write(to: logFile)
+        try Data(repeating: 3, count: 8_192).write(to: lockedLog)
+
+        final class OpsRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var trashed: [String] = []
+            var removed: [String] = []
+            var failPath: String?
+            func trash(_ url: URL) throws {
+                try lock.withLock {
+                    if url.path == failPath {
+                        throw NSError(domain: "CleanTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "文件被占用"])
+                    }
+                    trashed.append(url.path)
+                }
+            }
+            func remove(_ url: URL) throws {
+                try lock.withLock {
+                    if url.path == failPath {
+                        throw NSError(domain: "CleanTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "文件被占用"])
+                    }
+                    removed.append(url.path)
+                }
+            }
+            func snapshot() -> (trashed: [String], removed: [String]) {
+                lock.withLock { (trashed, removed) }
+            }
+        }
+
+        let ops = OpsRecorder()
+        ops.failPath = lockedLog.path
+        let mockExec = StorageCleanupExecutor(
+            homePath: fakeHome.path,
+            trashItem: { try ops.trash($0) },
+            removeItem: { try ops.remove($0) },
+            runningAppsProvider: { [] }
+        )
+
+        // 1. 移入废纸篓模式：普通日志走 trashItem，废纸篓内文件直接走 removeItem，被占用与受保护项跳过。
+        let items = [
+            CleanupItem(
+                id: trashFile.path, name: "t1.bin", path: trashFile.path, size: 16_384, modifiedAt: nil,
+                isDirectory: false, isTrashContent: true, safety: .safe, note: "", selected: true),
+            CleanupItem(
+                id: logFile.path, name: "a.log", path: logFile.path, size: 32_768, modifiedAt: nil,
+                isDirectory: false, isTrashContent: false, safety: .safe, note: "", selected: true),
+            CleanupItem(
+                id: lockedLog.path, name: "locked.log", path: lockedLog.path, size: 8_192, modifiedAt: nil,
+                isDirectory: false, isTrashContent: false, safety: .safe, note: "", selected: true),
+            CleanupItem(
+                id: "/System", name: "System", path: "/System", size: 1_000, modifiedAt: nil,
+                isDirectory: true, isTrashContent: false, safety: .safe, note: "", selected: true),
+        ]
+        let trashOutcome = mockExec.execute(items: items, mode: .moveToTrash)
+        #expect(trashOutcome.deletedCount == 2)
+        #expect(trashOutcome.freedBytes == 49_152)
+        #expect(trashOutcome.skipped.count == 2)
+        #expect(trashOutcome.summaryText.contains("移入废纸篓"))
+        #expect(trashOutcome.summaryText.contains("跳过 2 项"))
+        #expect(trashOutcome.pillText.contains("已释放"))
+        let recorded = ops.snapshot()
+        #expect(recorded.trashed == [logFile.path])
+        #expect(recorded.removed == [trashFile.path])
+
+        // 全部失败/空结果文案分支。
+        let allBlocked = mockExec.execute(items: [items[3]], mode: .deletePermanently)
+        #expect(allBlocked.deletedCount == 0 && allBlocked.pillText == "清理受阻")
+        #expect(mockExec.execute(items: [], mode: .deletePermanently).summaryText.contains("未选择"))
+
+        // 2. 真实文件系统删除验证（deleteSingle 彻底删除真实文件）。
+        let realExec = StorageCleanupExecutor(homePath: fakeHome.path, runningAppsProvider: { [] })
+        let realOutcome = realExec.deleteSingle(
+            path: lockedLog.path, name: "locked.log", size: 8_192, mode: .deletePermanently)
+        #expect(realOutcome.deletedCount == 1 && !fm.fileExists(atPath: lockedLog.path))
+
+        // 3. StorageCleaner 控制器完整生命周期：扫描、勾选、清空所选、单条删除与取消。
+        let cleaner = StorageCleaner(
+            home: fakeHome,
+            fullDiskAccessProvider: { true },
+            executor: realExec,
+            snapshotReader: { LocalSnapshotSummary(count: 1, names: ["com.apple.TimeMachine.1"]) }
+        )
+        cleaner.ensureScanned()
+        try await waitUntil { !cleaner.scanning && cleaner.lastScannedAt != nil }
+        #expect(cleaner.localSnapshots?.count == 1)
+        #expect(cleaner.selectedCount == 2)
+        #expect(cleaner.totalReclaimableBytes >= 49_152)
+        #expect(!cleaner.selectedAllInTrash)
+
+        cleaner.deselectAll()
+        #expect(cleaner.selectedCount == 0)
+        cleaner.selectSafeRecommended()
+        #expect(cleaner.selectedCount == 2)
+        cleaner.toggleCategory(id: "user-logs", selected: false)
+        #expect(cleaner.selectedAllInTrash)
+        let scannedLogID = try #require(
+            cleaner.categories.first { $0.id == "user-logs" }?.items.first { $0.name == "a.log" }?.id)
+        cleaner.toggleItem(categoryID: "user-logs", itemID: scannedLogID)
+        #expect(cleaner.selectedCount == 2)
+
+        var completedOutcome: StorageDeleteOutcome?
+        cleaner.cleanSelected(mode: .deletePermanently) { outcome in
+            completedOutcome = outcome
+        }
+        try await waitUntil { !cleaner.cleaning && cleaner.lastOutcome != nil }
+        #expect(completedOutcome?.deletedCount == 2)
+        #expect(!fm.fileExists(atPath: trashFile.path))
+        #expect(!fm.fileExists(atPath: logFile.path))
+        cleaner.dismissOutcome()
+        #expect(cleaner.lastOutcome == nil)
+        cleaner.cancel()
+    }
+
+    @MainActor @Test func analyzerCustomDirectoryLargeFileFiltersAndInPlaceRemoval() async throws {
+        let fm = FileManager.default
+        let rawDir = fm.temporaryDirectory.appendingPathComponent("mactask-customdir-\(UUID().uuidString)")
+        let rawHidden = rawDir.appendingPathComponent(".hidden-cache")
+        try fm.createDirectory(at: rawHidden, withIntermediateDirectories: true)
+        let dir = rawDir.resolvingSymlinksInPath()
+        let hidden = dir.appendingPathComponent(".hidden-cache")
+        defer { try? fm.removeItem(at: dir) }
+
+        let hiddenBlob = hidden.appendingPathComponent("blob.bin")
+        try Data(repeating: 0x55, count: 65_536).write(to: hiddenBlob)
+        let dmgFile = dir.appendingPathComponent("App.dmg")
+        try Data(repeating: 0x66, count: 131_072).write(to: dmgFile)
+
+        // LargeFileSizeFilter & LargeFileTypeFilter 全分支。
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-100 * 86_400)
+        let installerEntry = StorageEntry(
+            id: dmgFile.path, name: "App.dmg", subtitle: "~", path: dmgFile.path, size: 1_200_000_000,
+            isDirectory: false, isPackage: false, modifiedAt: now, categoryName: "下载",
+            symbol: "doc.fill", accentHex: 0x0, accessDenied: false, children: [])
+        let videoEntry = StorageEntry(
+            id: "/tmp/v.mp4", name: "v.mp4", subtitle: "~", path: "/tmp/v.mp4", size: 250_000_000,
+            isDirectory: false, isPackage: false, modifiedAt: oldDate, categoryName: "影音",
+            symbol: "doc.fill", accentHex: 0x0, accessDenied: false, children: [])
+        let zipEntry = StorageEntry(
+            id: "/tmp/a.zip", name: "a.zip", subtitle: "~", path: "/tmp/a.zip", size: 60_000_000,
+            isDirectory: false, isPackage: false, modifiedAt: now, categoryName: "文稿",
+            symbol: "doc.fill", accentHex: 0x0, accessDenied: false, children: [])
+
+        #expect(LargeFileTypeFilter.all.matches(installerEntry, now: now))
+        #expect(LargeFileTypeFilter.installer.matches(installerEntry, now: now))
+        #expect(!LargeFileTypeFilter.installer.matches(videoEntry, now: now))
+        #expect(LargeFileTypeFilter.media.matches(videoEntry, now: now))
+        #expect(LargeFileTypeFilter.archive.matches(zipEntry, now: now))
+        #expect(LargeFileTypeFilter.stale.matches(videoEntry, now: now))
+        #expect(!LargeFileTypeFilter.stale.matches(installerEntry, now: now))
+        #expect(LargeFileSizeFilter.mb50.minBytes == 50_000_000)
+        #expect(LargeFileSizeFilter.mb200.minBytes == 200_000_000)
+        #expect(LargeFileSizeFilter.gb1.minBytes == 1_000_000_000)
+
+        // 自定义目录深度分析（能看到 .hidden-cache 隐藏目录）与删除后原地刷新。
+        let analyzer = StorageAnalyzer(
+            specs: [
+                StorageCategorySpec(
+                    id: "dir", name: "测试", subtitle: "", symbol: "folder.fill", accentHex: 0x0, roots: [dir])
+            ],
+            breakdownProvider: {
+                DiskBreakdown(total: 10_000_000, strictFree: 2_000_000, importantAvailable: 3_000_000)
+            },
+            fullDiskAccessProvider: { true },
+            largeFileThreshold: 50_000,
+            observeAppActivation: false
+        )
+        analyzer.ensureScanned()
+        try await waitUntil { !analyzer.scanning && analyzer.lastScannedAt != nil }
+        #expect(analyzer.largeFiles.contains { $0.name == "App.dmg" })
+        #expect(analyzer.filteredLargeFiles(query: "dmg", sizeFilter: .mb50, typeFilter: .installer).isEmpty)
+
+        analyzer.analyzeDirectory(dir)
+        try await waitUntil { !analyzer.loadingSubfolder && analyzer.breadcrumbs.count == 1 }
+        #expect(analyzer.currentItems.contains { $0.name == ".hidden-cache" })
+        #expect(analyzer.currentItems.contains { $0.name == "App.dmg" })
+
+        // 即便传入 /var 软链形式路径，applyDeletedPaths 也能归一化匹配移除 /private/var 扫描条目。
+        analyzer.applyDeletedPaths([dmgFile.path])
+        #expect(!analyzer.currentItems.contains { $0.name == "App.dmg" })
+        #expect(!analyzer.largeFiles.contains { $0.name == "App.dmg" })
+    }
+}

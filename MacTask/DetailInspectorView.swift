@@ -347,6 +347,7 @@ struct StorageDetailDrawer: View {
     let shareFraction: Double?
     let onDrillDown: (() -> Void)?
     let onAuthorize: (() -> Void)?
+    var onDelete: (() -> Void)? = nil
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -408,6 +409,19 @@ struct StorageDetailDrawer: View {
                                 try? await Task.sleep(for: .milliseconds(1200))
                                 copiedPath = false
                             }
+                        }
+                        if let onDelete {
+                            let eligibility = StorageDeleteGuard.validateDeletion(path: path)
+                            let dangerTint = Theme.metricAccent(.cpu, level: .critical, scheme: scheme)
+                            actionPill(
+                                "删除…",
+                                symbol: "trash.fill",
+                                tint: eligibility.isAllowed ? dangerTint : nil,
+                                action: onDelete
+                            )
+                            .disabled(!eligibility.isAllowed)
+                            .opacity(eligibility.isAllowed ? 1 : 0.45)
+                            .help(eligibility.reason ?? "移入废纸篓或直接彻底删除")
                         }
                     }
                     Button(action: onClose) {

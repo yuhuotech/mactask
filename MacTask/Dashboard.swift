@@ -27,10 +27,12 @@ struct Dashboard: View {
     @Environment(\.colorScheme) private var scheme
     @State private var searching = false
     @State private var storage = StorageAnalyzer()
+    @State private var storageCleaner = StorageCleaner()
     @State private var networkMonitor: ProcessNetworkMonitor?
     @State private var memoryReclaimer = MemoryReclaimer()
     @State private var hoverRescan = false
     @State private var selectedStorageEntry: StorageEntry?
+    @State private var pendingStorageDelete: StorageEntry?
     @State private var selectedNetworkPID: Int32?
     @State private var inspectedProcess: ProcessDetail?
     @State private var inspectedStorage: StorageDetail?
@@ -72,6 +74,7 @@ struct Dashboard: View {
         .onDisappear {
             networkMonitor?.stop()
             storage.cancelScan()
+            storageCleaner.cancel()
             memoryReclaimer.cancel()
             monitor.setMemoryReclaimActive(false)
         }
@@ -120,6 +123,37 @@ struct Dashboard: View {
                 onCancel: {
                     watchdogEditor = nil
                 }
+            )
+        }
+        .alert(
+            "删除「\(pendingStorageDelete?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingStorageDelete != nil },
+                set: { if !$0 { pendingStorageDelete = nil } }
+            ),
+            presenting: pendingStorageDelete
+        ) { target in
+            let isInTrash =
+                target.path.map {
+                    StorageDeleteGuard.normalize($0)
+                        .hasPrefix(StorageDeleteGuard.normalize(NSHomeDirectory()) + "/.Trash/")
+                } == true
+            if !isInTrash {
+                Button("移入废纸篓（可恢复）") {
+                    pendingStorageDelete = nil
+                    deleteStorageEntry(target, mode: .moveToTrash)
+                }
+            }
+            Button(isInTrash ? "立即彻底删除" : "直接彻底删除（立即释放）", role: .destructive) {
+                pendingStorageDelete = nil
+                deleteStorageEntry(target, mode: .deletePermanently)
+            }
+            Button("取消", role: .cancel) {
+                pendingStorageDelete = nil
+            }
+        } message: { target in
+            Text(
+                "\(target.size.storageSize) · \(target.path.map { StorageScanEngine.shortDisplayPath($0) } ?? target.subtitle)\n可选择「移入废纸篓」保留撤销余地，或「直接彻底删除」立即释放磁盘空间。"
             )
         }
     }
@@ -380,45 +414,76 @@ struct Dashboard: View {
             let level = Resource.disk.loadLevel(snapshot)
             let diskAccent = Theme.metricAccent(.disk, level: level, scheme: scheme)
             let freeText = snapshot.disk.map { "可用 \($0.remaining.compactDiskSize)" } ?? "读取中"
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
                 IconBadge(symbol: Resource.disk.symbol, accent: diskAccent, size: 34, iconSize: 15.5)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("存储空间")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(Resource.disk.primaryValue(snapshot))
-                            .font(.system(size: 27, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(level == .normal ? .primary : diskAccent)
-                        if let total = Resource.disk.secondaryValue(snapshot) {
-                            Text(total)
-                                .font(.system(size: 14, weight: .medium, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("· \(freeText)")
-                            .font(.system(size: 12))
+                    HStack(spacing: 6) {
+                        Text("存储空间")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
+                        Text("· \(freeText)")
+                            .font(.system(size: 11, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                        storageCleanupInlineTag(accent: diskAccent)
+                    }
+                    .lineLimit(1)
+                    .frame(height: 17, alignment: .leading)
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(Resource.disk.primaryValue(snapshot))
+                                .font(.system(size: 26, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(level == .normal ? .primary : diskAccent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            if let total = Resource.disk.secondaryValue(snapshot) {
+                                Text(total)
+                                    .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        StorageCleanupControl(
+                            cleaner: storageCleaner,
+                            isCleanupMode: storage.mode == .cleanup,
+                            accent: diskAccent,
+                            onOpenCleanup: {
+                                storage.mode = .cleanup
+                                storageCleaner.ensureScanned()
+                            },
+                            onDismissOutcome: {
+                                storageCleaner.dismissOutcome()
+                            }
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
-                Spacer(minLength: 12)
+                Spacer(minLength: 8)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     HStack(spacing: 2) {
                         ForEach(StorageViewMode.allCases, id: \.self) { mode in
                             let selected = storage.mode == mode
                             Button {
                                 storage.mode = mode
+                                if mode == .cleanup {
+                                    storageCleaner.ensureScanned()
+                                }
                             } label: {
-                                Text(mode.rawValue)
-                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? accent : .secondary)
-                                    .padding(.horizontal, 10)
+                                Text(storageModeCompactTitle(mode))
+                                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(selected ? diskAccent : .secondary)
+                                    .padding(.horizontal, 9)
                                     .padding(.vertical, 4)
                                     .background(
-                                        selected ? accent.opacity(scheme == .dark ? 0.22 : 0.12) : .clear,
+                                        selected ? diskAccent.opacity(scheme == .dark ? 0.22 : 0.12) : .clear,
                                         in: Capsule()
                                     )
                             }
@@ -428,33 +493,50 @@ struct Dashboard: View {
                     .padding(2.5)
                     .background(Theme.wellFill(for: scheme), in: Capsule())
 
-                    if storage.scanning {
-                        HStack(spacing: 6) {
+                    if storage.mode == .cleanup ? storageCleaner.scanning : storage.scanning {
+                        HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
-                            Text("\(Int((storage.progress * 100).rounded()))%")
-                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                            Button("停止") { storage.cancelScan() }
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(Theme.wellFill(for: scheme), in: Capsule())
-                                .buttonStyle(.plain)
+                            if storage.mode != .cleanup {
+                                Text("\(Int((storage.progress * 100).rounded()))%")
+                                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            Button("停止") {
+                                if storage.mode == .cleanup {
+                                    storageCleaner.cancel()
+                                } else {
+                                    storage.cancelScan()
+                                }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Theme.wellFill(for: scheme), in: Capsule())
+                            .buttonStyle(.plain)
                         }
                     } else {
                         Button {
-                            storage.rescan()
+                            if storage.mode == .cleanup {
+                                storageCleaner.rescan()
+                            } else {
+                                storage.rescan()
+                                storageCleaner.rescan()
+                            }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                Text("重新扫描")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                Text("重扫")
+                                    .font(.system(size: 11, weight: .medium))
                             }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(hoverRescan ? .primary : .secondary)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .background(
                                 hoverRescan ? Theme.hoverFill(for: scheme) : Theme.wellFill(for: scheme),
@@ -463,6 +545,7 @@ struct Dashboard: View {
                         }
                         .buttonStyle(.plain)
                         .onHover { hoverRescan = $0 }
+                        .help("重新扫描存储分布与可清理空间")
                     }
                 }
             }
@@ -678,7 +761,18 @@ struct Dashboard: View {
                 }
             }
         case .storage:
-            StorageView(analyzer: storage, selectedEntry: $selectedStorageEntry, query: monitor.query)
+            StorageView(
+                analyzer: storage,
+                cleaner: storageCleaner,
+                selectedEntry: $selectedStorageEntry,
+                query: monitor.query,
+                onRequestDeleteEntry: { entry in
+                    pendingStorageDelete = entry
+                },
+                onCleanupFinished: { outcome in
+                    handleStorageDeleteOutcome(outcome)
+                }
+            )
         case .network:
             if let networkMonitor {
                 let physicalTotal = monitor.status.speed.map { $0.upload + $0.download }
@@ -759,6 +853,9 @@ struct Dashboard: View {
                                 storage.drillInto(entry)
                             } : nil,
                         onAuthorize: entry.accessDenied ? { storage.openFullDiskAccessSettings() } : nil,
+                        onDelete: {
+                            pendingStorageDelete = entry
+                        },
                         onClose: { selectedStorageEntry = nil }
                     )
                 }
@@ -1057,8 +1154,12 @@ struct Dashboard: View {
             let windowText = EnergyFormat.windowDuration(monitor.snapshot.energyWindowSeconds)
             return "\(energyCount) 个进程 · 1h能耗（\(windowText)）· 不含屏幕与受限系统进程"
         case .storage:
+            if storage.mode == .cleanup {
+                return "共 \(storageCleaner.categories.count) 组可清理项 · 已选 \(storageCleaner.selectedCount) 项"
+            }
             if storage.mode == .largeFiles {
-                return "\(storage.largeFiles.count) 个大文件（≥ 50 MB）"
+                let count = storage.filteredLargeFiles(query: monitor.query).count
+                return "\(count) 个大文件（\(storage.largeSizeFilter.rawValue)）"
             }
             return "\(storage.currentItems.count) 项存储统计"
         case .network:
@@ -1097,12 +1198,57 @@ struct Dashboard: View {
         ensureNetworkMonitor()
         if monitor.mainVisible && monitor.section == .storage {
             storage.ensureScanned()
+            storageCleaner.ensureScanned()
         }
         if monitor.mainVisible && monitor.section == .network {
             networkMonitor?.start()
         } else {
             networkMonitor?.stop()
         }
+    }
+
+    private func storageModeCompactTitle(_ mode: StorageViewMode) -> String {
+        switch mode {
+        case .categories: "分类分布"
+        case .largeFiles: "大文件"
+        case .cleanup: "清理"
+        }
+    }
+
+    @ViewBuilder
+    private func storageCleanupInlineTag(accent: Color) -> some View {
+        if storageCleaner.cleaning {
+            Text("正在安全清理…")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(accent)
+        } else if let outcome = storageCleaner.lastOutcome {
+            let tint: Color = outcome.deletedCount > 0 ? Theme.statusGood(for: scheme) : .orange
+            Text(outcome.summaryText)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+    }
+
+    private func deleteStorageEntry(_ entry: StorageEntry, mode: StorageDeleteMode) {
+        guard let path = entry.path else { return }
+        storageCleaner.deleteSingle(path: path, name: entry.name, size: entry.size, mode: mode) { outcome in
+            handleStorageDeleteOutcome(outcome)
+        }
+    }
+
+    private func handleStorageDeleteOutcome(_ outcome: StorageDeleteOutcome) {
+        if !outcome.deletedPaths.isEmpty {
+            let deletedSet = Set(outcome.deletedPaths)
+            storage.applyDeletedPaths(deletedSet)
+            if let selectedPath = selectedStorageEntry?.path,
+                deletedSet.contains(selectedPath)
+            {
+                selectedStorageEntry = nil
+            }
+        }
+        monitor.notice = outcome.summaryText
     }
 }
 
@@ -1302,6 +1448,94 @@ private struct SidebarMetricRow: View {
         case .watchdog:
             let wd = Theme.watchdogAccent(for: scheme)
             return (nil, GradientPair(start: wd, end: wd.opacity(0.8)), false)
+        }
+    }
+}
+
+private struct StorageCleanupControl: View {
+    let cleaner: StorageCleaner
+    let isCleanupMode: Bool
+    let accent: Color
+    let onOpenCleanup: () -> Void
+    let onDismissOutcome: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    var body: some View {
+        if cleaner.cleaning {
+            HStack(spacing: 4.5) {
+                SpinningReclaimIcon(color: accent)
+                Text("清理中 \(Int((cleaner.cleanProgress * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
+            .background(accent.opacity(scheme == .dark ? 0.22 : 0.14), in: Capsule())
+            .overlay(Capsule().strokeBorder(accent.opacity(0.42), lineWidth: 0.85))
+        } else if let outcome = cleaner.lastOutcome, outcome.deletedCount > 0 {
+            let tint = Theme.statusGood(for: scheme)
+            Button(action: onDismissOutcome) {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(outcome.pillText)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 9.5)
+                .padding(.vertical, 4.5)
+                .background(tint.opacity(scheme == .dark ? 0.18 : 0.11), in: Capsule())
+                .overlay(Capsule().strokeBorder(tint.opacity(0.36), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .help(outcome.summaryText)
+        } else {
+            let reclaimable = cleaner.totalReclaimableBytes
+            let title: String = {
+                if cleaner.scanning && cleaner.lastScannedAt == nil { return "扫描垃圾…" }
+                if reclaimable > 0 { return "空间清理 · \(reclaimable.compactDiskSize)" }
+                return "空间清理"
+            }()
+            Button(action: onOpenCleanup) {
+                HStack(spacing: 4.5) {
+                    if cleaner.scanning && cleaner.lastScannedAt == nil {
+                        SpinningReclaimIcon(color: accent)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(isCleanupMode ? .white : accent)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background {
+                    if isCleanupMode {
+                        Capsule().fill(accent.gradient)
+                    } else {
+                        Capsule().fill(
+                            accent.opacity(
+                                hovered ? (scheme == .dark ? 0.28 : 0.18) : (scheme == .dark ? 0.18 : 0.11))
+                        )
+                    }
+                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            accent.opacity(isCleanupMode ? 0.6 : (hovered ? 0.48 : 0.28)),
+                            lineWidth: isCleanupMode ? 0.9 : 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .help("扫描并清理废纸篓、应用缓存、日志、旧安装包与开发构建缓存")
         }
     }
 }
