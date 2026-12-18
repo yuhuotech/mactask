@@ -92,6 +92,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let monitor: Monitor
     private let updater: Updater
     private let loginItem: LoginItemManager
+    private let watchdog: CPUWatchdogController?
     private let statusItem: NSStatusItem
     private let panel: MenuPopoverPanel
     private var hostingController: PanelHostingController<MenuPanel>?
@@ -111,10 +112,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     var isPanelShown: Bool { panel.isVisible }
 
-    init(monitor: Monitor, updater: Updater, loginItem: LoginItemManager) {
+    init(
+        monitor: Monitor,
+        updater: Updater,
+        loginItem: LoginItemManager,
+        watchdog: CPUWatchdogController? = nil
+    ) {
         self.monitor = monitor
         self.updater = updater
         self.loginItem = loginItem
+        self.watchdog = watchdog
         self.statusItem = NSStatusBar.system.statusItem(withLength: StatusReading.menuImageSize.width)
         self.panel = MenuPopoverPanel()
         super.init()
@@ -189,6 +196,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let root = MenuPanel(
             monitor: monitor,
             updater: updater,
+            watchdog: watchdog,
             onOpenMain: { [weak self] in
                 self?.closePopover(restoreFocus: false)
                 self?.monitor.showMainWindow()

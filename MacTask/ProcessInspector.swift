@@ -18,6 +18,10 @@ struct ProcessDetail: Equatable, Sendable {
     let cpuTimeSeconds: TimeInterval?
     let diskReadBytes: UInt64?
     let diskWriteBytes: UInt64?
+    let energyJoules: Double?
+    let idleWakeups: UInt64?
+    let bundleIdentifier: String?
+    let appBundlePath: String?
     let permissionLimited: Bool
     let canTerminate: Bool
     let terminationBlockReason: String?
@@ -261,15 +265,29 @@ enum ProcessInspector {
             == Int32(MemoryLayout<proc_taskinfo>.size)
         let threadCount: Int32? = taskOK ? taskInfo.pti_threadnum : nil
 
-        var rusage = rusage_info_v4()
+        var rusage = rusage_info_v6()
         let rusageOK =
             withUnsafeMutableBytes(of: &rusage) {
-                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
+                proc_pid_rusage(pid, RUSAGE_INFO_V6, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
             } == 0
         let cpuTimeSeconds: TimeInterval? =
             rusageOK ? InspectorFormat.machTicksToSeconds(rusage.ri_user_time &+ rusage.ri_system_time) : nil
         let diskReadBytes: UInt64? = rusageOK ? rusage.ri_diskio_bytesread : nil
         let diskWriteBytes: UInt64? = rusageOK ? rusage.ri_diskio_byteswritten : nil
+        let energyJoules: Double? =
+            rusageOK ? Double(rusage.ri_energy_nj &+ rusage.ri_billed_energy) / 1_000_000_000.0 : nil
+        let idleWakeups: UInt64? = rusageOK ? rusage.ri_pkg_idle_wkups : nil
+
+        let runningApp = NSRunningApplication(processIdentifier: pid)
+        let bundleIdentifier = runningApp?.bundleIdentifier
+        let appBundlePath: String?
+        if let path = revealPath, path.hasSuffix(".app") {
+            appBundlePath = path
+        } else if let urlPath = runningApp?.bundleURL?.path, urlPath.hasSuffix(".app") {
+            appBundlePath = InspectorFormat.revealPath(from: urlPath)
+        } else {
+            appBundlePath = nil
+        }
 
         let commandLine = readCommandLine(pid: pid)
         let architecture = detectArchitecture(pid: pid)
@@ -292,6 +310,10 @@ enum ProcessInspector {
             cpuTimeSeconds: cpuTimeSeconds,
             diskReadBytes: diskReadBytes,
             diskWriteBytes: diskWriteBytes,
+            energyJoules: energyJoules,
+            idleWakeups: idleWakeups,
+            bundleIdentifier: bundleIdentifier,
+            appBundlePath: appBundlePath,
             permissionLimited: permissionLimited,
             canTerminate: eligibility.allowed,
             terminationBlockReason: eligibility.reason

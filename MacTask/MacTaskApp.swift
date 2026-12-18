@@ -6,17 +6,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var monitor: Monitor?
     var updater: Updater?
     var loginItem: LoginItemManager?
+    var watchdog: CPUWatchdogController?
     private var statusBar: StatusBarController?
 
-    func attach(monitor: Monitor, updater: Updater, loginItem: LoginItemManager) {
+    func attach(
+        monitor: Monitor,
+        updater: Updater,
+        loginItem: LoginItemManager,
+        watchdog: CPUWatchdogController
+    ) {
         self.monitor = monitor
         self.updater = updater
         self.loginItem = loginItem
+        self.watchdog = watchdog
+        watchdog.onNotice = { [weak monitor] message in
+            monitor?.notice = message
+        }
+        watchdog.attach(to: monitor)
         monitor.onDockVisibilityChange = { [weak self] showInDock in
             self?.setDockVisible(showInDock)
         }
         if statusBar == nil {
-            statusBar = StatusBarController(monitor: monitor, updater: updater, loginItem: loginItem)
+            statusBar = StatusBarController(
+                monitor: monitor, updater: updater, loginItem: loginItem, watchdog: watchdog)
         }
         updater.startBackgroundChecks()
     }
@@ -45,7 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let monitor, let updater, let loginItem, statusBar == nil {
-            statusBar = StatusBarController(monitor: monitor, updater: updater, loginItem: loginItem)
+            statusBar = StatusBarController(
+                monitor: monitor, updater: updater, loginItem: loginItem, watchdog: watchdog)
         }
     }
 
@@ -67,13 +80,15 @@ struct MacTaskApp: App {
     @State private var monitor = Monitor()
     @State private var updater = Updater()
     @State private var loginItem = LoginItemManager()
+    @State private var watchdog = CPUWatchdogController()
 
     var body: some Scene {
         Window("MacTask", id: "main") {
-            Dashboard(monitor: monitor, updater: updater)
+            Dashboard(monitor: monitor, updater: updater, watchdog: watchdog)
                 .background(WindowObserver(surface: .main, monitor: monitor))
                 .onAppear {
-                    delegate.attach(monitor: monitor, updater: updater, loginItem: loginItem)
+                    delegate.attach(
+                        monitor: monitor, updater: updater, loginItem: loginItem, watchdog: watchdog)
                 }
         }
         .defaultSize(width: 980, height: 640)

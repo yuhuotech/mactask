@@ -8,6 +8,7 @@ struct ProcessDetailDrawer: View {
     let virtualTraffic: Bool
     let accent: Color
     let onLocateProcess: (() -> Void)?
+    var onAddToWatchdog: (() -> Void)? = nil
     let onTerminate: (ProcessTerminationTarget, ProcessTerminationMode) -> Void
     let onClose: () -> Void
 
@@ -77,6 +78,17 @@ struct ProcessDetailDrawer: View {
                     ) {
                         copyToPasteboard(String(detail.pid), tag: "pid")
                     }
+                    if let onAddToWatchdog {
+                        drawerAction(
+                            "加入守护",
+                            symbol: "shield.lefthalf.filled",
+                            tint: detail.canTerminate ? Theme.watchdogAccent(for: scheme) : nil,
+                            action: onAddToWatchdog
+                        )
+                        .disabled(!detail.canTerminate)
+                        .opacity(detail.canTerminate ? 1 : 0.45)
+                        .help(detail.terminationBlockReason ?? "为该程序创建 CPU 超标守护规则")
+                    }
                     let dangerTint = Theme.metricAccent(.cpu, level: .critical, scheme: scheme)
                     drawerAction(
                         "结束进程",
@@ -139,16 +151,17 @@ struct ProcessDetailDrawer: View {
                         tint: Theme.processCPUAccent(for: processRow?.cpu, scheme: scheme)
                     )
                     statTile(
+                        title: "实时功耗",
+                        value: processRow?.energyWatts.map(EnergyFormat.processWatts) ?? "—",
+                        tint: Theme.processEnergyAccent(for: processRow?.energyWatts, scheme: scheme)
+                    )
+                    statTile(
                         title: "物理内存",
                         value: processRow?.memory?.memorySize ?? "—"
                     )
                     statTile(
-                        title: "线程数",
-                        value: detail.threadCount.map { "\($0)" } ?? "—"
-                    )
-                    statTile(
-                        title: "已运行时长",
-                        value: uptimeText
+                        title: "线程 / 运行",
+                        value: threadsAndUptime
                     )
                     statTile(
                         title: "累计磁盘读写",
@@ -169,6 +182,15 @@ struct ProcessDetailDrawer: View {
                     }
                     if let cpuTime = detail.cpuTimeSeconds {
                         metaItem(label: "累计 CPU", value: InspectorFormat.duration(cpuTime))
+                    }
+                    if let h1 = processRow?.energy1hJoules {
+                        metaItem(label: "1h能耗", value: EnergyFormat.wattHours(fromJoules: h1))
+                    }
+                    if let joules = detail.energyJoules, joules > 0 {
+                        metaItem(label: "启动至今能耗", value: EnergyFormat.wattHours(fromJoules: joules))
+                    }
+                    if let wakeups = detail.idleWakeups, wakeups > 0 {
+                        metaItem(label: "累计唤醒", value: "\(wakeups)")
                     }
                     if let started = detail.startedAt {
                         metaItem(

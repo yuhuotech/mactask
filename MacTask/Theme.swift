@@ -34,6 +34,20 @@ enum LoadLevel: Equatable, Sendable {
         if cpu >= 35 { return .elevated }
         return .normal
     }
+
+    static func forProcessEnergy(_ watts: Double?) -> LoadLevel {
+        guard let watts else { return .normal }
+        if watts >= 4.0 { return .critical }
+        if watts >= 1.2 { return .elevated }
+        return .normal
+    }
+
+    static func forProcessEnergy1h(_ joules: Double?) -> LoadLevel {
+        guard let joules else { return .normal }
+        if joules >= 3_600 { return .critical }
+        if joules >= 720 { return .elevated }
+        return .normal
+    }
 }
 
 struct GradientPair: Equatable, Sendable {
@@ -96,6 +110,32 @@ enum Theme {
 
     static func networkAccent(for scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(hex: 0x60A5FA) : Color(hex: 0x3B82F6)
+    }
+
+    static func energyGradient(level: LoadLevel = .normal, scheme: ColorScheme) -> GradientPair {
+        let dark = scheme == .dark
+        switch level {
+        case .critical:
+            return dark
+                ? GradientPair(start: Color(hex: 0xF87171), end: Color(hex: 0xFB7185))
+                : GradientPair(start: Color(hex: 0xE5484D), end: Color(hex: 0xF43F5E))
+        case .elevated:
+            return dark
+                ? GradientPair(start: Color(hex: 0xFBBF24), end: Color(hex: 0xFB923C))
+                : GradientPair(start: Color(hex: 0xE5900B), end: Color(hex: 0xF97316))
+        case .normal:
+            return dark
+                ? GradientPair(start: Color(hex: 0x34D399), end: Color(hex: 0x6EE7B7))
+                : GradientPair(start: Color(hex: 0x10B981), end: Color(hex: 0x34D399))
+        }
+    }
+
+    static func energyAccent(level: LoadLevel = .normal, scheme: ColorScheme) -> Color {
+        energyGradient(level: level, scheme: scheme).start
+    }
+
+    static func watchdogAccent(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(hex: 0x818CF8) : Color(hex: 0x4F46E5)
     }
 
     static func statusGood(for scheme: ColorScheme) -> Color {
@@ -164,6 +204,42 @@ enum Theme {
         case .normal: return NSColor.systemBlue
         }
     }
+
+    static func processEnergyAccent(for watts: Double?, scheme: ColorScheme) -> Color? {
+        guard let watts, watts >= 0.05 else { return nil }
+        switch LoadLevel.forProcessEnergy(watts) {
+        case .critical: return scheme == .dark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
+        case .elevated: return scheme == .dark ? Color(hex: 0xFBBF24) : Color(hex: 0xD97706)
+        case .normal: return scheme == .dark ? Color(hex: 0x34D399) : Color(hex: 0x059669)
+        }
+    }
+
+    static func processEnergyNSColor(for watts: Double?) -> NSColor? {
+        guard let watts, watts >= 0.05 else { return nil }
+        switch LoadLevel.forProcessEnergy(watts) {
+        case .critical: return NSColor.systemRed
+        case .elevated: return NSColor.systemOrange
+        case .normal: return NSColor.systemGreen
+        }
+    }
+
+    static func processEnergy1hAccent(for joules: Double?, scheme: ColorScheme) -> Color? {
+        guard let joules, joules >= 36 else { return nil }
+        switch LoadLevel.forProcessEnergy1h(joules) {
+        case .critical: return scheme == .dark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
+        case .elevated: return scheme == .dark ? Color(hex: 0xFBBF24) : Color(hex: 0xD97706)
+        case .normal: return scheme == .dark ? Color(hex: 0x34D399) : Color(hex: 0x059669)
+        }
+    }
+
+    static func processEnergy1hNSColor(for joules: Double?) -> NSColor? {
+        guard let joules, joules >= 36 else { return nil }
+        switch LoadLevel.forProcessEnergy1h(joules) {
+        case .critical: return NSColor.systemRed
+        case .elevated: return NSColor.systemOrange
+        case .normal: return NSColor.systemGreen
+        }
+    }
 }
 
 extension Color {
@@ -191,6 +267,27 @@ enum SparklineMath {
         return history.map { point in
             let xRatio = max(0, min(1, 1 + point.date.timeIntervalSince(end) / window))
             let yRatio = max(0, min(1, point.value / 100))
+            return CGPoint(
+                x: insetX + usableWidth * xRatio,
+                y: insetY + usableHeight * (1 - yRatio)
+            )
+        }
+    }
+
+    static func scaledPoints(
+        from history: [CPUPoint], in size: CGSize, maxValue: Double, window: TimeInterval = 60,
+        insetX: CGFloat = 6, insetY: CGFloat = 5
+    ) -> [CGPoint] {
+        guard let end = history.last?.date, history.count > 1,
+            maxValue > 0, size.width > insetX * 2, size.height > insetY * 2
+        else {
+            return []
+        }
+        let usableWidth = size.width - insetX * 2
+        let usableHeight = size.height - insetY * 2
+        return history.map { point in
+            let xRatio = max(0, min(1, 1 + point.date.timeIntervalSince(end) / window))
+            let yRatio = max(0, min(1, point.value / maxValue))
             return CGPoint(
                 x: insetX + usableWidth * xRatio,
                 y: insetY + usableHeight * (1 - yRatio)

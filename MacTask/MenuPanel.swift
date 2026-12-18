@@ -1,15 +1,22 @@
 import AppKit
 import SwiftUI
 
+private enum MenuTopMode: String, CaseIterable {
+    case cpu = "CPU"
+    case energy = "能耗"
+}
+
 struct MenuPanel: View {
     let monitor: Monitor
     let updater: Updater
+    var watchdog: CPUWatchdogController?
     let onOpenMain: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var hoverCheckUpdate = false
     @State private var hoverOpenMain = false
     @State private var hoverQuit = false
+    @State private var topMode: MenuTopMode = .cpu
 
     var body: some View {
         let snapshot = monitor.snapshot
@@ -19,16 +26,34 @@ struct MenuPanel: View {
                 .fill(Theme.subtleSeparator(for: scheme))
                 .frame(height: 0.75)
             heroResources(snapshot: snapshot)
-            Button {
-                monitor.selectSection(.network)
-                onOpenMain()
-            } label: {
-                NetworkRates(monitor: monitor, compact: true)
-                    .popoverSectionStyle()
+            HStack(spacing: 8) {
+                MenuDualCardTile(
+                    accent: Theme.networkAccent(for: scheme),
+                    helpText: "在主窗口查看应用实时网速排行",
+                    action: {
+                        monitor.selectSection(.network)
+                        onOpenMain()
+                    }
+                ) {
+                    MenuNetworkCompactCard(status: monitor.status)
+                }
+
+                MenuDualCardTile(
+                    accent: Theme.energyAccent(level: snapshot.energy?.loadLevel ?? .normal, scheme: scheme),
+                    helpText: "在主窗口查看整机功率与 1h 累计能耗",
+                    action: {
+                        monitor.selectSection(.energy)
+                        onOpenMain()
+                    }
+                ) {
+                    EnergyMenuCard(reading: snapshot.energy)
+                }
             }
-            .buttonStyle(.plain)
-            .help("在主窗口查看应用实时网速排行")
+            .fixedSize(horizontal: false, vertical: true)
             topProcesses(snapshot: snapshot)
+            if let watchdog, watchdog.isActivelyMonitoring || watchdog.latestEvent != nil {
+                watchdogStrip(watchdog: watchdog)
+            }
             let criticalWarnings = snapshot.warnings.filter { !$0.contains("进程权限受限") }
             if !criticalWarnings.isEmpty {
                 noticeStrip(
@@ -120,17 +145,48 @@ struct MenuPanel: View {
     }
 
     private func topProcesses(snapshot: Snapshot) -> some View {
-        let accent = Theme.metricAccent(.cpu, scheme: scheme)
+        let accent =
+            topMode == .cpu
+            ? Theme.metricAccent(.cpu, scheme: scheme)
+            : Theme.energyAccent(level: .normal, scheme: scheme)
+        let rows = topMode == .cpu ? snapshot.top : snapshot.topEnergy
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
-                IconBadge(symbol: "flame.fill", accent: accent, size: 20, iconSize: 10)
-                Text("CPU 占用最高")
+                IconBadge(
+                    symbol: topMode == .cpu ? "flame.fill" : "bolt.fill",
+                    accent: accent,
+                    size: 20,
+                    iconSize: 10
+                )
+                Text(topMode == .cpu ? "CPU 占用最高" : "1h能耗最高")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Text("点击定位")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 2) {
+                    ForEach(MenuTopMode.allCases, id: \.self) { mode in
+                        let selected = topMode == mode
+                        let modeAccent =
+                            mode == .cpu
+                            ? Theme.metricAccent(.cpu, scheme: scheme)
+                            : Theme.energyAccent(level: .normal, scheme: scheme)
+                        Button {
+                            topMode = mode
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? modeAccent : .secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    selected ? modeAccent.opacity(scheme == .dark ? 0.22 : 0.13) : .clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Theme.wellFill(for: scheme), in: Capsule())
             }
 
             VStack(spacing: 2) {
@@ -139,7 +195,7 @@ struct MenuPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
-                } else if snapshot.top.isEmpty {
+                } else if rows.isEmpty {
                     HStack(spacing: 6) {
                         if snapshot.cpu == nil {
                             ProgressView().controlSize(.small)
@@ -150,9 +206,9 @@ struct MenuPanel: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
                 } else {
-                    ForEach(snapshot.top) { row in
-                        MenuProcessRow(row: row) {
-                            monitor.locate(row)
+                    ForEach(rows) { row in
+                        MenuProcessRow(row: row, mode: topMode) {
+                            monitor.locate(row, preferEnergy: topMode == .energy)
                             onOpenMain()
                         }
                     }
@@ -161,6 +217,50 @@ struct MenuPanel: View {
             .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
         }
         .popoverSectionStyle(padding: 10)
+    }
+
+    private func watchdogStrip(watchdog: CPUWatchdogController) -> some View {
+        let accent = Theme.watchdogAccent(for: scheme)
+        let title: String = {
+            if let latest = watchdog.latestEvent,
+                Date().timeIntervalSince(latest.timestamp) < 300
+            {
+                return "\(latest.ruleName) · \(latest.outcome.label)"
+            }
+            return "CPU 守护中 · \(watchdog.enabledRuleCount) 条规则"
+        }()
+        return Button {
+            monitor.selectSection(.watchdog)
+            onOpenMain()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("管理")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                Theme.popoverCardFill(for: scheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(accent.opacity(0.24), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .help("在主窗口查看和管理 CPU 守护规则")
     }
 
     private func noticeStrip(text: String, symbol: String) -> some View {
@@ -323,16 +423,44 @@ private struct MenuRingTile: View {
 
 private struct MenuProcessRow: View {
     let row: ProcessRow
+    let mode: MenuTopMode
     let action: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var hovered = false
 
     var body: some View {
-        let cpu = row.cpu
-        let level = LoadLevel.forProcessCPU(cpu)
-        let barGradient = Theme.metricGradient(.cpu, level: level, scheme: scheme)
-        let pillAccent = Theme.processCPUAccent(for: cpu, scheme: scheme)
+        let metricValue: (ratio: Double, text: String, gradient: GradientPair, accent: Color?)? = {
+            switch mode {
+            case .cpu:
+                guard let cpu = row.cpu else { return nil }
+                let level = LoadLevel.forProcessCPU(cpu)
+                return (
+                    min(1, cpu / 100),
+                    percent(cpu),
+                    Theme.metricGradient(.cpu, level: level, scheme: scheme),
+                    Theme.processCPUAccent(for: cpu, scheme: scheme)
+                )
+            case .energy:
+                if let joules = row.energy1hJoules {
+                    let level = LoadLevel.forProcessEnergy1h(joules)
+                    return (
+                        min(1, joules / 3_600.0),
+                        EnergyFormat.wattHours(fromJoules: joules),
+                        Theme.energyGradient(level: level, scheme: scheme),
+                        Theme.processEnergy1hAccent(for: joules, scheme: scheme)
+                    )
+                }
+                guard let watts = row.energyWatts else { return nil }
+                let level = LoadLevel.forProcessEnergy(watts)
+                return (
+                    min(1, watts / 5.0),
+                    EnergyFormat.processWatts(watts),
+                    Theme.energyGradient(level: level, scheme: scheme),
+                    Theme.processEnergyAccent(for: watts, scheme: scheme)
+                )
+            }
+        }()
 
         Button(action: action) {
             HStack(spacing: 8) {
@@ -347,17 +475,17 @@ private struct MenuProcessRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                if let cpu {
-                    Meter(value: min(1, cpu / 100), gradient: barGradient, height: 4)
+                if let metric = metricValue {
+                    Meter(value: metric.ratio, gradient: metric.gradient, height: 4)
                         .frame(width: 34)
-                    Text(percent(cpu))
+                    Text(metric.text)
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(pillAccent ?? .secondary)
-                        .frame(width: 52, alignment: .center)
+                        .foregroundStyle(metric.accent ?? .secondary)
+                        .frame(width: 58, alignment: .center)
                         .padding(.vertical, 2.5)
                         .background {
-                            if let pillAccent {
+                            if let pillAccent = metric.accent {
                                 Capsule().fill(pillAccent.opacity(scheme == .dark ? 0.18 : 0.11))
                             }
                         }
@@ -379,7 +507,123 @@ private struct MenuProcessRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("定位到 \(row.name) · PID \(row.id.pid)")
+        .help(rowHelpText)
+    }
+
+    private var rowHelpText: String {
+        if mode == .energy {
+            let h1 = row.energy1hJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
+            let instant = row.energyWatts.map(EnergyFormat.processWatts) ?? "—"
+            return "定位到 \(row.name) · PID \(row.id.pid) · 1h能耗 \(h1) · 实时 \(instant)"
+        }
+        return "定位到 \(row.name) · PID \(row.id.pid)"
+    }
+}
+
+private struct MenuDualCardTile<Content: View>: View {
+    let accent: Color
+    let helpText: String
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            content()
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            hovered ? accent.opacity(0.42) : Theme.cardStroke(for: scheme),
+                            lineWidth: hovered ? 1 : 0.5
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .animation(.easeOut(duration: 0.14), value: hovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(helpText)
+    }
+}
+
+private struct MenuNetworkCompactCard: View {
+    let status: StatusReading
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let upColor = Theme.uploadColor(for: scheme)
+        let downColor = Theme.downloadColor(for: scheme)
+        let netAccent = Theme.networkAccent(for: scheme)
+        let active = status.speed.map { $0.upload + $0.download > 0 } == true
+
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                IconBadge(symbol: "arrow.up.arrow.down", accent: netAccent, size: 20, iconSize: 10)
+                Text("实时网速")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if status.networkError == nil {
+                    Circle()
+                        .fill(active ? Theme.statusGood(for: scheme) : Color.secondary.opacity(0.45))
+                        .frame(width: 5.5, height: 5.5)
+                }
+            }
+
+            if status.networkError != nil {
+                VStack(spacing: 5) {
+                    speedRow(label: "上行", symbol: "arrow.up", color: .secondary, value: "不可用")
+                    speedRow(label: "下行", symbol: "arrow.down", color: .secondary, value: "—")
+                }
+            } else {
+                VStack(spacing: 5) {
+                    speedRow(label: "上行", symbol: "arrow.up", color: upColor, value: status.upload)
+                    speedRow(label: "下行", symbol: "arrow.down", color: downColor, value: status.download)
+                }
+            }
+        }
+    }
+
+    private func speedRow(label: String, symbol: String, color: Color, value: String) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color.opacity(scheme == .dark ? 0.2 : 0.13))
+                .frame(width: 18, height: 18)
+                .overlay {
+                    Image(systemName: symbol)
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(color)
+                }
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Text(value)
+                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(Theme.wellFill(for: scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Theme.subtleSeparator(for: scheme), lineWidth: 0.5)
+        )
+        .accessibilityElement(children: .combine)
     }
 }
 

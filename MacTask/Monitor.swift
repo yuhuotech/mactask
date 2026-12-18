@@ -4,8 +4,10 @@ import SwiftUI
 enum DashboardSection: String, CaseIterable, Identifiable, Equatable, Sendable {
     case cpu = "CPU"
     case memory = "内存"
+    case energy = "能耗"
     case storage = "存储"
     case network = "实时网速"
+    case watchdog = "CPU 守护"
 
     var id: Self { self }
 
@@ -13,13 +15,19 @@ enum DashboardSection: String, CaseIterable, Identifiable, Equatable, Sendable {
         switch self {
         case .cpu: "cpu.fill"
         case .memory: "memorychip.fill"
+        case .energy: "bolt.fill"
         case .storage: "internaldrive.fill"
         case .network: "arrow.up.arrow.down"
+        case .watchdog: "shield.lefthalf.filled"
         }
     }
 
     var isProcessList: Bool {
         self == .cpu || self == .memory
+    }
+
+    var supportsProcessSelection: Bool {
+        self == .cpu || self == .memory || self == .energy
     }
 }
 
@@ -36,8 +44,10 @@ final class Monitor: NSObject {
     private(set) var snapshot = Snapshot()
     private(set) var status = StatusReading()
     private(set) var history: [CPUPoint] = []
+    private(set) var energyHistory: [CPUPoint] = []
     var query = ""
     var order = ProcessOrder()
+    var energyOrder = EnergyOrder()
     var section: DashboardSection = .cpu
     var selection: ProcessID?
     var reveal: ProcessID?
@@ -50,6 +60,9 @@ final class Monitor: NSObject {
     var openMainWindow: (() -> Void)?
     var onStatusChange: ((StatusReading) -> Void)?
     var onDockVisibilityChange: ((Bool) -> Void)?
+    var onSnapshotUpdate: ((Snapshot) -> Void)?
+    var onPollingStateChange: ((Bool) -> Void)?
+    var onSleepStateChange: ((Bool) -> Void)?
     private let sampler = SystemSampler()
     private let mainOcclusionGrace: Duration
     private var visible: Set<Surface> = []
@@ -57,6 +70,9 @@ final class Monitor: NSObject {
     private var polling: Task<Void, Never>?
     private var mainHideTask: Task<Void, Never>?
     private var statusPolling: Task<Void, Never>?
+
+    var isPollingActive: Bool { polling != nil && !sleeping }
+    var isSleeping: Bool { sleeping }
 
     init(mainOcclusionGrace: Duration = .seconds(15)) {
         self.mainOcclusionGrace = mainOcclusionGrace
@@ -121,11 +137,13 @@ final class Monitor: NSObject {
             polling = nil
             snapshot = Snapshot()
             history = []
+            energyHistory = []
             updateStatus(StatusReading())
         } else {
             startStatusPolling()
         }
         mainVisible = visible.contains(.main) && !sleeping
+        onSleepStateChange?(sleeping)
         updatePolling()
     }
 
@@ -203,8 +221,10 @@ final class Monitor: NSObject {
 
     private func updatePolling() {
         guard !visible.isEmpty, !sleeping else {
+            let wasActive = polling != nil
             polling?.cancel()
             polling = nil
+            if wasActive { onPollingStateChange?(false) }
             return
         }
         guard polling == nil else { return }
@@ -212,6 +232,7 @@ final class Monitor: NSObject {
         if !preserveExistingRows {
             snapshot = Snapshot()
             history = []
+            energyHistory = []
         }
         polling = Task {
             var first = true
@@ -231,11 +252,13 @@ final class Monitor: NSObject {
                 } catch {
                     notice = error.localizedDescription
                     polling = nil
+                    onPollingStateChange?(false)
                     return
                 }
                 first = false
             }
         }
+        onPollingStateChange?(true)
     }
 
     private func applyWarmup(_ next: Snapshot) {
@@ -243,6 +266,7 @@ final class Monitor: NSObject {
             snapshot.memory = next.memory ?? snapshot.memory
         }
         snapshot.disk = next.disk ?? snapshot.disk
+        snapshot.energy = next.energy ?? snapshot.energy
         snapshot.warnings = next.warnings
         snapshot.timestamp = next.timestamp
     }
@@ -266,6 +290,15 @@ final class Monitor: NSObject {
         } else {
             history.removeAll()
         }
+        if let time = next.timestamp, let watts = next.energy?.systemPowerWatts {
+            if let last = energyHistory.last, !(0...5).contains(time.timeIntervalSince(last.date)) {
+                energyHistory.removeAll()
+            }
+            energyHistory.removeAll { time.timeIntervalSince($0.date) > 60 }
+            energyHistory.append(CPUPoint(date: time, value: watts))
+        } else if next.timestamp == nil {
+            energyHistory.removeAll()
+        }
 
         if !isReclaimingMemory, let selection, next.processError == nil,
             !next.rows.contains(where: { $0.id == selection })
@@ -274,6 +307,7 @@ final class Monitor: NSObject {
             reveal = nil
             notice = "所选进程已退出"
         }
+        onSnapshotUpdate?(snapshot)
     }
 
     func setMemoryReclaimActive(_ active: Bool) {
@@ -299,17 +333,24 @@ final class Monitor: NSObject {
             order = ProcessOrder()
         case .memory:
             order = ProcessOrder(column: .memory)
-        case .storage, .network:
+        case .energy:
+            energyOrder = EnergyOrder()
+        case .storage, .network, .watchdog:
             break
         }
     }
 
-    func locate(_ row: ProcessRow) {
+    func locate(_ row: ProcessRow, preferEnergy: Bool = false) {
         guard let current = snapshot.rows.first(where: { $0.id == row.id }) else {
             notice = snapshot.processError ?? "该进程已退出"
             return
         }
-        if !section.isProcessList { section = .cpu }
+        if preferEnergy {
+            section = .energy
+            energyOrder = EnergyOrder()
+        } else if !section.isProcessList {
+            section = .cpu
+        }
         if !current.matches(query.trimmingCharacters(in: .whitespacesAndNewlines)) { query = "" }
         notice = nil
         selection = row.id

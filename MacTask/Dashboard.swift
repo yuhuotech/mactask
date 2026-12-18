@@ -13,9 +13,16 @@ private struct SidebarGlassBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+private struct WatchdogEditorContext: Identifiable {
+    let id = UUID()
+    let rule: CPUWatchdogRule
+    let isEditing: Bool
+}
+
 struct Dashboard: View {
     @Bindable var monitor: Monitor
     let updater: Updater
+    @Bindable var watchdog: CPUWatchdogController
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var scheme
     @State private var searching = false
@@ -27,6 +34,7 @@ struct Dashboard: View {
     @State private var selectedNetworkPID: Int32?
     @State private var inspectedProcess: ProcessDetail?
     @State private var inspectedStorage: StorageDetail?
+    @State private var watchdogEditor: WatchdogEditorContext?
 
     var body: some View {
         let snapshot = monitor.snapshot
@@ -92,11 +100,27 @@ struct Dashboard: View {
             selectedStorageEntry = nil
         }
         .onChange(of: monitor.snapshot.timestamp) { _, _ in
-            if monitor.section.isProcessList && monitor.selection != nil {
+            if monitor.section.supportsProcessSelection && monitor.selection != nil {
                 refreshInspector()
             } else if monitor.section == .network && selectedNetworkPID != nil {
                 refreshInspector()
             }
+        }
+        .sheet(item: $watchdogEditor) { context in
+            WatchdogRuleEditorSheet(
+                initialRule: context.rule,
+                isEditing: context.isEditing,
+                runningProcesses: monitor.snapshot.rows,
+                onSave: { saved in
+                    watchdog.addOrUpdateRule(saved)
+                    watchdogEditor = nil
+                    monitor.notice =
+                        context.isEditing ? "已更新守护规则「\(saved.name)」" : "已添加守护规则「\(saved.name)」"
+                },
+                onCancel: {
+                    watchdogEditor = nil
+                }
+            )
         }
     }
 
@@ -116,7 +140,8 @@ struct Dashboard: View {
                     section: section,
                     selected: monitor.section == section,
                     snapshot: snapshot,
-                    status: monitor.status
+                    status: monitor.status,
+                    watchdog: watchdog
                 ) {
                     monitor.selectSection(section)
                 }
@@ -163,8 +188,10 @@ struct Dashboard: View {
         switch monitor.section {
         case .cpu: Theme.metricAccent(.cpu, level: Resource.cpu.loadLevel(snapshot), scheme: scheme)
         case .memory: Theme.metricAccent(.memory, level: Resource.memory.loadLevel(snapshot), scheme: scheme)
+        case .energy: Theme.energyAccent(level: snapshot.energy?.loadLevel ?? .normal, scheme: scheme)
         case .storage: Theme.metricAccent(.disk, level: Resource.disk.loadLevel(snapshot), scheme: scheme)
         case .network: Theme.networkAccent(for: scheme)
+        case .watchdog: Theme.watchdogAccent(for: scheme)
         }
     }
 
@@ -295,6 +322,58 @@ struct Dashboard: View {
             }
             .animation(.easeInOut(duration: 0.32), value: snapshot.memory?.used)
             .animation(.easeInOut(duration: 0.22), value: memoryReclaimer.state)
+            .padding(.horizontal, 20)
+
+        case .energy:
+            let reading = snapshot.energy
+            let level = reading?.loadLevel ?? .normal
+            let gradient = Theme.energyGradient(level: level, scheme: scheme)
+            let peakWatts = max(20.0, (monitor.energyHistory.map(\.value).max() ?? 0) * 1.15)
+            HStack(alignment: .center, spacing: 14) {
+                IconBadge(symbol: "bolt.fill", accent: gradient.start, size: 34, iconSize: 15.5)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("整机实时功耗")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        if let reading {
+                            Text(reading.powerSourceKind.sourceLabel)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                            if reading.isLowPowerModeEnabled {
+                                MetricPillBadge(text: "低电量模式", accent: .orange)
+                            }
+                            if reading.thermalState.isElevated {
+                                MetricPillBadge(text: reading.thermalState.label, accent: .orange)
+                            }
+                        }
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(reading?.systemPowerWatts.map(EnergyFormat.systemWatts) ?? "—")
+                            .font(.system(size: 27, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(level == .normal ? .primary : gradient.start)
+                        Text(energyHeaderSubtitle(reading))
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 12)
+                VStack(alignment: .trailing, spacing: 3) {
+                    SmoothSparkline(history: monitor.energyHistory, gradient: gradient, maxValue: peakWatts)
+                        .frame(width: 248, height: 32)
+                    Text(
+                        monitor.energyHistory.isEmpty
+                            ? "近 60 秒整机功耗走势"
+                            : "近 60 秒功耗 · 峰值 \(EnergyFormat.systemWatts(monitor.energyHistory.map(\.value).max() ?? 0))"
+                    )
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                }
+            }
             .padding(.horizontal, 20)
 
         case .storage:
@@ -477,7 +556,93 @@ struct Dashboard: View {
                 }
             }
             .padding(.horizontal, 20)
+
+        case .watchdog:
+            let wdAccent = Theme.watchdogAccent(for: scheme)
+            let stateBadge: (text: String, tint: Color) = {
+                if !watchdog.isEnabled { return ("已暂停", .secondary) }
+                if watchdog.enabledRuleCount == 0 { return ("待添加规则", .secondary) }
+                return (
+                    watchdog.isBackgroundPolling ? "后台巡检中" : "实时守护中",
+                    Theme.statusGood(for: scheme)
+                )
+            }()
+            HStack(alignment: .center, spacing: 14) {
+                IconBadge(symbol: "shield.lefthalf.filled", accent: wdAccent, size: 34, iconSize: 15.5)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("CPU 监控守护")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        MetricPillBadge(text: stateBadge.text, accent: stateBadge.tint)
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("\(watchdog.enabledRuleCount) 条运行中")
+                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                        Text("共 \(watchdog.rules.count) 条规则 · 仅对名单内程序生效")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Text("总开关")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Toggle("", isOn: $watchdog.isEnabled)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                    }
+                    Button {
+                        watchdogEditor = WatchdogEditorContext(
+                            rule: CPUWatchdogRule(name: ""), isEditing: false)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("新建规则")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(wdAccent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
         }
+    }
+
+    private func energyHeaderSubtitle(_ reading: SystemEnergyReading?) -> String {
+        guard let reading else { return "正在读取系统电源数据…" }
+        var parts: [String] = []
+        if let battery = reading.battery {
+            parts.append("\(battery.statusText) \(battery.levelPercent)%")
+            if let inputW = reading.adapterInputWatts, battery.externalConnected {
+                parts.append("输入 \(EnergyFormat.systemWatts(inputW))")
+            }
+            if let batW = battery.batteryPowerWatts, abs(batW) >= 0.2 {
+                parts.append("电池 \(EnergyFormat.signedWatts(batW))")
+            }
+            if let health = battery.healthPercent {
+                parts.append("健康度 \(health)%")
+            }
+            if let cycles = battery.cycleCount {
+                parts.append("\(cycles) 循环")
+            }
+        } else {
+            parts.append("交流供电")
+            parts.append(reading.thermalState.label)
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -497,6 +662,21 @@ struct Dashboard: View {
                     ContentUnavailableView("没有匹配的进程", systemImage: "magnifyingglass")
                 }
             }
+        case .energy:
+            let energyRows = snapshot.filteredEnergy(query: monitor.query, order: monitor.energyOrder)
+            EnergyTable(
+                monitor: monitor, rows: energyRows, selection: monitor.selection,
+                reveal: monitor.reveal, order: monitor.energyOrder
+            )
+            .overlay {
+                if let message = snapshot.processError {
+                    ContentUnavailableView(message, systemImage: "exclamationmark.triangle")
+                } else if snapshot.timestamp == nil {
+                    ProgressView("正在采集进程能耗…")
+                } else if energyRows.isEmpty {
+                    ContentUnavailableView("没有匹配的进程", systemImage: "magnifyingglass")
+                }
+            }
         case .storage:
             StorageView(analyzer: storage, selectedEntry: $selectedStorageEntry, query: monitor.query)
         case .network:
@@ -513,21 +693,35 @@ struct Dashboard: View {
                 ProgressView("正在准备网速监控…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        case .watchdog:
+            WatchdogView(
+                watchdog: watchdog,
+                monitor: monitor,
+                query: monitor.query,
+                onAddRule: {
+                    watchdogEditor = WatchdogEditorContext(
+                        rule: CPUWatchdogRule(name: ""), isEditing: false)
+                },
+                onEditRule: { rule in
+                    watchdogEditor = WatchdogEditorContext(rule: rule, isEditing: true)
+                }
+            )
         }
     }
 
     private var hasActiveInspector: Bool {
         switch monitor.section {
-        case .cpu, .memory: return inspectedProcess != nil && monitor.selection != nil
+        case .cpu, .memory, .energy: return inspectedProcess != nil && monitor.selection != nil
         case .storage: return inspectedStorage != nil && selectedStorageEntry != nil
         case .network: return inspectedProcess != nil && selectedNetworkPID != nil
+        case .watchdog: return false
         }
     }
 
     @ViewBuilder
     private func inspectorDrawer(snapshot: Snapshot, accent: Color) -> some View {
         switch monitor.section {
-        case .cpu, .memory:
+        case .cpu, .memory, .energy:
             if let selection = monitor.selection, let detail = inspectedProcess {
                 let row = snapshot.rows.first { $0.id == selection }
                 VStack(spacing: 0) {
@@ -539,6 +733,10 @@ struct Dashboard: View {
                         virtualTraffic: false,
                         accent: accent,
                         onLocateProcess: nil,
+                        onAddToWatchdog: {
+                            watchdogEditor = WatchdogEditorContext(
+                                rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
+                        },
                         onTerminate: { target, mode in terminateProcess(target, mode: mode) },
                         onClose: { monitor.selection = nil }
                     )
@@ -584,20 +782,27 @@ struct Dashboard: View {
                             selectedNetworkPID = nil
                             monitor.locate(pid: pid)
                         },
+                        onAddToWatchdog: {
+                            watchdogEditor = WatchdogEditorContext(
+                                rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
+                        },
                         onTerminate: { target, mode in terminateProcess(target, mode: mode) },
                         onClose: { selectedNetworkPID = nil }
                     )
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        case .watchdog:
+            EmptyView()
         }
     }
 
     private func clearCurrentSelection() {
         switch monitor.section {
-        case .cpu, .memory: monitor.selection = nil
+        case .cpu, .memory, .energy: monitor.selection = nil
         case .storage: selectedStorageEntry = nil
         case .network: selectedNetworkPID = nil
+        case .watchdog: break
         }
     }
 
@@ -697,7 +902,7 @@ struct Dashboard: View {
 
     private func refreshInspector() {
         switch monitor.section {
-        case .cpu, .memory:
+        case .cpu, .memory, .energy:
             guard let selection = monitor.selection else {
                 inspectedProcess = nil
                 return
@@ -720,6 +925,9 @@ struct Dashboard: View {
                 return
             }
             inspectedStorage = StorageInspector.inspect(entry)
+        case .watchdog:
+            inspectedProcess = nil
+            inspectedStorage = nil
         }
     }
 
@@ -831,9 +1039,10 @@ struct Dashboard: View {
 
     private var searchPlaceholder: String {
         switch monitor.section {
-        case .cpu, .memory: "搜索进程名或 PID"
+        case .cpu, .memory, .energy: "搜索进程名或 PID"
         case .storage: "搜索目录、分类或文件名"
         case .network: "搜索联网应用名或 PID"
+        case .watchdog: "搜索守护规则或路径"
         }
     }
 
@@ -841,6 +1050,12 @@ struct Dashboard: View {
         switch monitor.section {
         case .cpu, .memory:
             return "\(rows.count) 个进程"
+        case .energy:
+            let energyCount = monitor.snapshot.filteredEnergy(
+                query: monitor.query, order: monitor.energyOrder
+            ).count
+            let windowText = EnergyFormat.windowDuration(monitor.snapshot.energyWindowSeconds)
+            return "\(energyCount) 个进程 · 1h能耗（\(windowText)）· 不含屏幕与受限系统进程"
         case .storage:
             if storage.mode == .largeFiles {
                 return "\(storage.largeFiles.count) 个大文件（≥ 50 MB）"
@@ -849,14 +1064,17 @@ struct Dashboard: View {
         case .network:
             let count = networkMonitor?.filtered(query: monitor.query).count ?? 0
             return "\(count) 个联网应用"
+        case .watchdog:
+            return "\(watchdog.enabledRuleCount) 条规则启用 · 历史记录 \(watchdog.events.count) 条"
         }
     }
 
     private func footerTimestamp(snapshot: Snapshot) -> Date? {
         switch monitor.section {
-        case .cpu, .memory: snapshot.timestamp
+        case .cpu, .memory, .energy: snapshot.timestamp
         case .storage: storage.lastScannedAt ?? snapshot.timestamp
         case .network: networkMonitor?.updatedAt ?? snapshot.timestamp
+        case .watchdog: watchdog.latestEvent?.timestamp ?? snapshot.timestamp
         }
     }
 
@@ -893,6 +1111,7 @@ private struct SidebarMetricRow: View {
     let selected: Bool
     let snapshot: Snapshot
     let status: StatusReading
+    let watchdog: CPUWatchdogController
     let action: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -949,6 +1168,14 @@ private struct SidebarMetricRow: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .padding(.leading, 29)
+                } else if section == .watchdog {
+                    Text(secondaryReadout)
+                        .font(.system(size: 10, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .padding(.leading, 29)
                 } else {
                     VStack(alignment: .leading, spacing: 4) {
                         GeometryReader { proxy in
@@ -1007,11 +1234,16 @@ private struct SidebarMetricRow: View {
             return Resource.cpu.primaryValue(snapshot)
         case .memory:
             return snapshot.memory.map { "\(Int(($0.ratio * 100).rounded()))%" } ?? "—"
+        case .energy:
+            return snapshot.energy?.systemPowerWatts.map(EnergyFormat.systemWatts) ?? "—"
         case .storage:
             return snapshot.disk.map { "\(Int(($0.ratio * 100).rounded()))%" } ?? "—"
         case .network:
             guard let speed = status.speed else { return "—" }
             return NetworkSpeed.format(speed.upload + speed.download)
+        case .watchdog:
+            guard watchdog.isEnabled else { return "暂停" }
+            return "\(watchdog.enabledRuleCount) 条"
         }
     }
 
@@ -1021,11 +1253,20 @@ private struct SidebarMetricRow: View {
             return "近 60 秒负载"
         case .memory:
             return snapshot.memory.map { "\($0.used.memorySize) / \($0.total.memorySize)" } ?? "读取中"
+        case .energy:
+            if let battery = snapshot.energy?.battery {
+                return battery.compactBadgeText
+            }
+            return snapshot.energy?.thermalState.label ?? "读取中"
         case .storage:
             return snapshot.disk.map { "剩 \($0.remaining.compactDiskSize) / \($0.total.compactDiskSize)" }
                 ?? "读取中"
         case .network:
             return ""
+        case .watchdog:
+            if !watchdog.isEnabled { return "总开关已关闭" }
+            if watchdog.enabledRuleCount == 0 { return "点击添加规则" }
+            return watchdog.isBackgroundPolling ? "后台低功耗巡检" : "实时监控白名单"
         }
     }
 
@@ -1043,6 +1284,12 @@ private struct SidebarMetricRow: View {
                 Resource.memory.fraction(snapshot), Theme.metricGradient(.memory, level: level, scheme: scheme),
                 level != .normal
             )
+        case .energy:
+            let level = snapshot.energy?.loadLevel ?? .normal
+            return (
+                snapshot.energy?.powerFraction(), Theme.energyGradient(level: level, scheme: scheme),
+                level != .normal
+            )
         case .storage:
             let level = Resource.disk.loadLevel(snapshot)
             return (
@@ -1052,6 +1299,9 @@ private struct SidebarMetricRow: View {
         case .network:
             let net = Theme.networkAccent(for: scheme)
             return (nil, GradientPair(start: net, end: Theme.downloadColor(for: scheme)), false)
+        case .watchdog:
+            let wd = Theme.watchdogAccent(for: scheme)
+            return (nil, GradientPair(start: wd, end: wd.opacity(0.8)), false)
         }
     }
 }

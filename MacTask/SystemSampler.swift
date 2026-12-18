@@ -2,17 +2,49 @@ import Darwin
 import Foundation
 
 actor SystemSampler {
+    private struct ProcessUsageSample {
+        let cpuTicks: UInt64
+        let energyNanojoules: UInt64
+        let idleWakeups: UInt64
+    }
+
+    private struct ProcessMetaCache {
+        let comm: String
+        let full: String
+        let executablePath: String?
+    }
+
+    private let energyReader: any SystemEnergyReadingProvider
+    private let timebaseSecondsPerTick: Double
     private var statusTicks: CPUTicks?
     private var traffic: NetworkTraffic?
     private var previousTicks: CPUTicks?
     private var previousTime: UInt64?
-    private var previousUsage: [ProcessID: UInt64] = [:]
-    private var processNames: [ProcessID: (comm: String, full: String)] = [:]
+    private var previousUsage: [ProcessID: ProcessUsageSample] = [:]
+    private var processMeta: [ProcessID: ProcessMetaCache] = [:]
+    private var energyWindow = EnergyWindowTracker()
+    private var lastBackgroundEnergyTick: Date?
     private var disk: Capacity?
     private var lastDiskRead: Date?
 
+    init(energyReader: any SystemEnergyReadingProvider = LiveSystemEnergyReader()) {
+        self.energyReader = energyReader
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        if info.denom > 0 {
+            self.timebaseSecondsPerTick = Double(info.numer) / Double(info.denom) / 1_000_000_000.0
+        } else {
+            self.timebaseSecondsPerTick = 1.0 / 1_000_000_000.0
+        }
+    }
+
     func status(reset: Bool) -> StatusReading {
         var result = StatusReading()
+        let now = Date()
+        if reset {
+            energyWindow.reset()
+            lastBackgroundEnergyTick = nil
+        }
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         let ticks = cpuTicks(host)
@@ -26,7 +58,32 @@ actor SystemSampler {
             traffic = nil
             result.networkError = error.localizedDescription
         }
+        // 菜单栏常驻期间每 30 秒轻量记录一次进程累计能耗基线，关闭窗口后 1h 窗口依然持续生效。
+        if lastBackgroundEnergyTick.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
+            recordLightweightEnergyCheckpoint(now: now)
+            lastBackgroundEnergyTick = now
+        }
         return result
+    }
+
+    private func recordLightweightEnergyCheckpoint(now: Date) {
+        guard let list = try? processes() else { return }
+        var samples: [(id: ProcessID, totalEnergyNJ: UInt64)] = []
+        samples.reserveCapacity(list.count)
+        for entry in list {
+            let proc = entry.kp_proc
+            guard proc.p_stat != SZOMB else { continue }
+            let pid = proc.p_pid
+            let start = proc.p_un.__p_starttime
+            let id = ProcessID(pid: pid, start: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec))
+            var info = rusage_info_v6()
+            let st = withUnsafeMutableBytes(of: &info) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V6, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
+            }
+            guard st == 0, info.ri_proc_exit_abstime == 0 else { continue }
+            samples.append((id: id, totalEnergyNJ: info.ri_energy_nj &+ info.ri_billed_energy))
+        }
+        _ = energyWindow.record(samples: samples, now: now)
     }
 
     func sample(reset: Bool) -> Snapshot {
@@ -34,7 +91,7 @@ actor SystemSampler {
             previousTicks = nil
             previousTime = nil
             previousUsage.removeAll(keepingCapacity: true)
-            processNames.removeAll(keepingCapacity: true)
+            processMeta.removeAll(keepingCapacity: true)
         }
 
         var result = Snapshot()
@@ -48,6 +105,7 @@ actor SystemSampler {
         previousTicks = ticks
         result.memory = memoryUsage(host)
         if result.memory == nil { result.warnings.append("内存读取失败") }
+        result.energy = energyReader.read()
 
         if reset || lastDiskRead.map({ now.timeIntervalSince($0) >= 30 }) != false {
             do {
@@ -71,7 +129,7 @@ actor SystemSampler {
         if disk == nil && lastDiskRead != nil { result.warnings.append("存储容量不可用") }
 
         do {
-            try readProcesses(into: &result)
+            try readProcesses(into: &result, now: now)
         } catch {
             previousTime = nil
             previousUsage.removeAll()
@@ -126,50 +184,78 @@ actor SystemSampler {
         return list
     }
 
-    private func readProcesses(into result: inout Snapshot) throws {
+    private func readProcesses(into result: inout Snapshot, now: Date) throws {
         let list = try processes()
         // ri_user_time、ri_system_time 和 mach_absolute_time 使用相同的时基。
         let time = mach_absolute_time()
         let elapsed = previousTime.map { time - $0 } ?? 0
-        var usage = [ProcessID: UInt64](minimumCapacity: list.count)
-        var nextNames = [ProcessID: (comm: String, full: String)](minimumCapacity: list.count)
+        let elapsedSeconds = Double(elapsed) * timebaseSecondsPerTick
+        var usage = [ProcessID: ProcessUsageSample](minimumCapacity: list.count)
+        var nextMeta = [ProcessID: ProcessMetaCache](minimumCapacity: list.count)
+        var energySamples: [(id: ProcessID, totalEnergyNJ: UInt64)] = []
+        energySamples.reserveCapacity(list.count)
+        var pendingRows:
+            [(
+                id: ProcessID, name: String, cpu: Double?, memory: UInt64?, energyWatts: Double?,
+                idleWakeupsPerSecond: Double?, executablePath: String?
+            )] = []
+        pendingRows.reserveCapacity(list.count)
         var denied = 0
         var failed = 0
         var buffer = [CChar](repeating: 0, count: 256)
-        result.rows.reserveCapacity(list.count)
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         for entry in list {
             var proc = entry.kp_proc
             guard proc.p_stat != SZOMB else { continue }
             let pid = proc.p_pid
             let start = proc.p_un.__p_starttime
             let id = ProcessID(pid: pid, start: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec))
-            var info = rusage_info_v0()
+            var info = rusage_info_v6()
             let status = withUnsafeMutableBytes(of: &info) {
-                proc_pid_rusage(pid, RUSAGE_INFO_V0, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
+                proc_pid_rusage(pid, RUSAGE_INFO_V6, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
             }
             let usageError = errno
             var cpu: Double?
             var memory: UInt64?
+            var energyWatts: Double?
+            var idleWakeupsPerSecond: Double?
             let comm = withUnsafeBytes(of: &proc.p_comm) {
                 String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
             }
             var name = comm
+            var executablePath: String?
             if status == 0 {
                 guard info.ri_proc_exit_abstime == 0 else { continue }
-                let total = info.ri_user_time + info.ri_system_time
-                usage[id] = total
-                cpu = ProcessRow.percent(current: total, previous: previousUsage[id], elapsed: elapsed)
+                let totalCPU = info.ri_user_time &+ info.ri_system_time
+                let totalEnergyNJ = info.ri_energy_nj &+ info.ri_billed_energy
+                let idleWakeups = info.ri_pkg_idle_wkups
+                let prev = previousUsage[id]
+                usage[id] = ProcessUsageSample(
+                    cpuTicks: totalCPU, energyNanojoules: totalEnergyNJ, idleWakeups: idleWakeups)
+                energySamples.append((id: id, totalEnergyNJ: totalEnergyNJ))
+                cpu = ProcessRow.percent(current: totalCPU, previous: prev?.cpuTicks, elapsed: elapsed)
+                energyWatts = ProcessRow.energyWatts(
+                    currentNanojoules: totalEnergyNJ, previousNanojoules: prev?.energyNanojoules,
+                    elapsedSeconds: elapsedSeconds)
+                idleWakeupsPerSecond = ProcessRow.rate(
+                    current: idleWakeups, previous: prev?.idleWakeups, elapsedSeconds: elapsedSeconds)
                 memory = info.ri_phys_footprint
-                if let cached = processNames[id], cached.comm == comm {
+                if let cached = processMeta[id], cached.comm == comm {
                     name = cached.full
+                    executablePath = cached.executablePath
                 } else {
                     let length = proc_name(pid, &buffer, 256)
                     if length > 0 {
                         name = String(
                             decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
                     }
+                    let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+                    if pathLen > 0 {
+                        executablePath = String(
+                            decoding: pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    }
                 }
-                nextNames[id] = (comm, name)
+                nextMeta[id] = ProcessMetaCache(comm: comm, full: name, executablePath: executablePath)
             } else {
                 switch usageError {
                 case ESRCH: continue
@@ -177,10 +263,30 @@ actor SystemSampler {
                 default: failed += 1
                 }
             }
-            result.rows.append(ProcessRow(id: id, name: name, cpu: cpu, memory: memory))
+            pendingRows.append(
+                (id, name, cpu, memory, energyWatts, idleWakeupsPerSecond, executablePath)
+            )
+        }
+        let windowJoules = energyWindow.record(samples: energySamples, now: now)
+        lastBackgroundEnergyTick = now
+        result.energyWindowSeconds = energyWindow.observedWindowSeconds(at: now)
+        result.rows.reserveCapacity(pendingRows.count)
+        for item in pendingRows {
+            result.rows.append(
+                ProcessRow(
+                    id: item.id,
+                    name: item.name,
+                    cpu: item.cpu,
+                    memory: item.memory,
+                    energyWatts: item.energyWatts,
+                    energy1hJoules: windowJoules[item.id],
+                    idleWakeupsPerSecond: item.idleWakeupsPerSecond,
+                    executablePath: item.executablePath
+                )
+            )
         }
         previousUsage = usage
-        processNames = nextNames
+        processMeta = nextMeta
         previousTime = time
         result.rows.sort(by: ProcessOrder().precedes)
         if denied > 0 { result.warnings.append("\(denied) 个进程权限受限") }

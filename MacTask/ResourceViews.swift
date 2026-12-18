@@ -315,6 +315,7 @@ struct RingGauge: View {
 struct SmoothSparkline: View {
     let history: [CPUPoint]
     let gradient: GradientPair
+    var maxValue: Double = 100
 
     @Environment(\.colorScheme) private var scheme
 
@@ -337,7 +338,11 @@ struct SmoothSparkline: View {
                     style: StrokeStyle(lineWidth: 0.75, dash: [3, 3])
                 )
 
-                let points = SparklineMath.points(from: history, in: size, insetX: 6, insetY: 6)
+                let points =
+                    maxValue == 100
+                    ? SparklineMath.points(from: history, in: size, insetX: 6, insetY: 6)
+                    : SparklineMath.scaledPoints(
+                        from: history, in: size, maxValue: maxValue, insetX: 6, insetY: 6)
                 guard points.count > 1, let first = points.first, let last = points.last else { return }
                 let linePath = SparklineMath.smoothPath(through: points)
 
