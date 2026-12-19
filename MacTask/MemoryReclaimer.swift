@@ -101,7 +101,7 @@ struct MemoryReclaimOutcome: Equatable, Sendable {
         let elapsed = String(format: "%.1f 秒", max(0.1, elapsedSeconds))
         switch kind {
         case .skippedHighPressure:
-            return "检测到系统当前内存压力偏高，已跳过安全压测，建议在下方结束高占用进程"
+            return "系统当前处于高危内存压力或可用余量极低，已跳过安全压测，建议在下方结束高占用进程"
         case .cancelled:
             return "内存释放已取消，临时缓冲已全部归还系统"
         case .reclaimedUsed, .refreshedCache, .alreadyOptimal:
@@ -123,15 +123,20 @@ struct MemoryReclaimOutcome: Equatable, Sendable {
 protocol MemoryReclaimBackend: Sendable {
     func readSnapshot() -> MemoryReclaimSnapshot?
     func readPressureLevel() -> Int32
+    func readMemoryStatusLevel() -> Int32?
     func allocateAndTouch(bytes: UInt64) -> UInt?
     func deallocate(handle: UInt, bytes: UInt64)
     func releaseSelfAllocator()
     func sleep(milliseconds: UInt64)
 }
 
+extension MemoryReclaimBackend {
+    func readMemoryStatusLevel() -> Int32? { nil }
+}
+
 final class LiveMemoryReclaimBackend: MemoryReclaimBackend, @unchecked Sendable {
     private let lock = NSLock()
-    private var sourceTriggered = false
+    private var triggeredPressureLevel: Int32 = 0
     private let pageStride: Int
 
     init() {
@@ -145,12 +150,12 @@ final class LiveMemoryReclaimBackend: MemoryReclaimBackend, @unchecked Sendable 
         }
     }
 
-    func markPressureSourceTriggered() {
-        lock.withLock { sourceTriggered = true }
+    func markPressureSourceTriggered(level: Int32 = MemoryReclaimEngine.pressureWarning) {
+        lock.withLock { triggeredPressureLevel = max(triggeredPressureLevel, level) }
     }
 
     func resetPressureSource() {
-        lock.withLock { sourceTriggered = false }
+        lock.withLock { triggeredPressureLevel = 0 }
     }
 
     func readSnapshot() -> MemoryReclaimSnapshot? {
@@ -183,12 +188,21 @@ final class LiveMemoryReclaimBackend: MemoryReclaimBackend, @unchecked Sendable 
     }
 
     func readPressureLevel() -> Int32 {
-        if lock.withLock({ sourceTriggered }) { return 2 }
-        var level: Int32 = 1
+        let triggered = lock.withLock { triggeredPressureLevel }
+        var level: Int32 = MemoryReclaimEngine.pressureNormal
         var size = MemoryLayout<Int32>.size
-        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 else {
-            return 1
+        if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) != 0 {
+            level = MemoryReclaimEngine.pressureNormal
         }
+        return max(level, triggered)
+    }
+
+    func readMemoryStatusLevel() -> Int32? {
+        var level: Int32 = -1
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_level", &level, &size, nil, 0) == 0,
+            (0...100).contains(level)
+        else { return nil }
         return level
     }
 
@@ -227,17 +241,54 @@ final class LiveMemoryReclaimBackend: MemoryReclaimBackend, @unchecked Sendable 
 enum MemoryReclaimEngine {
     static let gib: UInt64 = 1_073_741_824
     static let mib: UInt64 = 1_048_576
+    static let pressureNormal: Int32 = 1
+    static let pressureWarning: Int32 = 2
+    static let pressureCritical: Int32 = 4
+    // 内核可用裕量低于等于 15% 时视为高危压力，不再尝试分配缓冲。
+    static let minSafeMemoryStatusLevel: Int32 = 15
     // 允许最多 2048 页 (~32 MB) 额外 swap 写入作为硬熔断，防止冲击 SSD。
     static let maxAdditionalSwapoutPages: UInt64 = 2_048
 
-    static func targetBudget(for before: MemoryReclaimSnapshot) -> UInt64 {
+    static func shouldSkipForHighPressure(
+        before: MemoryReclaimSnapshot,
+        pressureLevel: Int32,
+        memoryStatusLevel: Int32?
+    ) -> Bool {
+        if pressureLevel >= pressureCritical { return true }
+        if let status = memoryStatusLevel, status <= minSafeMemoryStatusLevel { return true }
+        if pressureLevel >= pressureWarning {
+            // 处于 WARN 档但物理可回收缓存/空闲余量极少时，避免强行挤压引发 swap。
+            let minHeadroom = min(gib, before.totalBytes / 16)
+            return before.headroomBytes < minHeadroom
+        }
+        return false
+    }
+
+    static func targetBudget(
+        for before: MemoryReclaimSnapshot,
+        initialPressure: Int32 = pressureNormal
+    ) -> UInt64 {
+        if initialPressure >= pressureWarning {
+            // WARN 温和整理模式：严格控制在当前可回收余量的 85% 以内，保留缓冲垫且不激进超发。
+            let gentleHeadroom = UInt64(Double(before.headroomBytes) * 0.85)
+            let gentleCap = max(2 * gib, before.totalBytes / 6)
+            return min(gentleHeadroom, gentleCap)
+        }
         let extraNudge = min(2 * gib, before.totalBytes / 8)
         let desired = before.headroomBytes &+ extraNudge
         let cap = UInt64(Double(before.totalBytes) * 0.65)
         return min(desired, cap)
     }
 
-    static func stepPolicy(headroomBytes: UInt64) -> (chunkBytes: UInt64, pauseMs: UInt64) {
+    static func stepPolicy(headroomBytes: UInt64, gentleMode: Bool = false) -> (
+        chunkBytes: UInt64, pauseMs: UInt64
+    ) {
+        if gentleMode {
+            if headroomBytes >= 4 * gib {
+                return (128 * mib, 14)
+            }
+            return (64 * mib, 18)
+        }
         if headroomBytes >= 6 * gib {
             return (256 * mib, 6)
         }
@@ -259,7 +310,11 @@ enum MemoryReclaimEngine {
         let start = now()
         onProgress(0.06)
 
-        if backend.readPressureLevel() >= 2 {
+        let initialPressure = backend.readPressureLevel()
+        let initialStatusLevel = backend.readMemoryStatusLevel()
+        if shouldSkipForHighPressure(
+            before: before, pressureLevel: initialPressure, memoryStatusLevel: initialStatusLevel)
+        {
             backend.releaseSelfAllocator()
             let after = backend.readSnapshot() ?? before
             onProgress(1.0)
@@ -271,7 +326,9 @@ enum MemoryReclaimEngine {
             )
         }
 
-        let budget = targetBudget(for: before)
+        let gentleMode = initialPressure >= pressureWarning
+        let stopPressureThreshold = gentleMode ? pressureCritical : pressureWarning
+        let budget = targetBudget(for: before, initialPressure: initialPressure)
         var blocks: [(handle: UInt, bytes: UInt64)] = []
         var allocated: UInt64 = 0
         var stopReason: MemoryReclaimOutcome.StopReason = .budgetReached
@@ -290,7 +347,11 @@ enum MemoryReclaimEngine {
                 stopReason = .cancelled
                 break
             }
-            if backend.readPressureLevel() >= 2 {
+            if backend.readPressureLevel() >= stopPressureThreshold {
+                stopReason = .pressureWarning
+                break
+            }
+            if let curStatus = backend.readMemoryStatusLevel(), curStatus <= minSafeMemoryStatusLevel {
                 stopReason = .pressureWarning
                 break
             }
@@ -304,7 +365,7 @@ enum MemoryReclaimEngine {
                 break
             }
 
-            let policy = stepPolicy(headroomBytes: current.headroomBytes)
+            let policy = stepPolicy(headroomBytes: current.headroomBytes, gentleMode: gentleMode)
             let remaining = budget - allocated
             let chunk = min(policy.chunkBytes, remaining)
             guard let handle = backend.allocateAndTouch(bytes: chunk) else {
@@ -400,11 +461,17 @@ final class MemoryReclaimer {
             var pressureSource: DispatchSourceMemoryPressure?
             if let live = backend as? LiveMemoryReclaimBackend {
                 live.resetPressureSource()
+                let initialPressure = live.readPressureLevel()
+                // 若启动时已处于 WARN 档，仅监听 .critical 避免源刚恢复就立即自激打断温和整理。
+                let isAlreadyWarn = initialPressure >= MemoryReclaimEngine.pressureWarning
+                let mask: DispatchSource.MemoryPressureEvent = isAlreadyWarn ? [.critical] : [.warning, .critical]
+                let triggerLevel =
+                    isAlreadyWarn ? MemoryReclaimEngine.pressureCritical : MemoryReclaimEngine.pressureWarning
                 let src = DispatchSource.makeMemoryPressureSource(
-                    eventMask: [.warning, .critical],
+                    eventMask: mask,
                     queue: DispatchQueue.global(qos: .userInteractive)
                 )
-                src.setEventHandler { live.markPressureSourceTriggered() }
+                src.setEventHandler { live.markPressureSourceTriggered(level: triggerLevel) }
                 src.resume()
                 pressureSource = src
             }

@@ -684,29 +684,36 @@ struct InsightsTests {
         #expect(baseBefore.headroomBytes == 14 * gib + 512 * mib)
         #expect(baseBefore.capacity.used == 24 * gib && baseBefore.capacity.total == 48 * gib)
         #expect(MemoryReclaimEngine.targetBudget(for: baseBefore) == 16 * gib + 512 * mib)
+        #expect(MemoryReclaimEngine.targetBudget(for: baseBefore, initialPressure: 2) == 8 * gib)
         #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 8 * gib).chunkBytes == 256 * mib)
         #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 4 * gib).chunkBytes == 128 * mib)
         #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 1 * gib).chunkBytes == 64 * mib)
+        #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 6 * gib, gentleMode: true).chunkBytes == 128 * mib)
+        #expect(MemoryReclaimEngine.stepPolicy(headroomBytes: 2 * gib, gentleMode: true).chunkBytes == 64 * mib)
 
         final class FakeBackend: MemoryReclaimBackend, @unchecked Sendable {
             private let lock = NSLock()
             var snapshots: [MemoryReclaimSnapshot?]
             var pressureAtStep: [Int32]
+            var statusLevelAtStep: [Int32?]
             var failAllocAfter: Int?
             var allocatedHandles: [UInt] = []
             var deallocatedHandles: [UInt] = []
             var selfReliefCount = 0
             private var snapIndex = 0
             private var pressureIndex = 0
+            private var statusLevelIndex = 0
             private var nextHandle: UInt = 1
 
             init(
                 snapshots: [MemoryReclaimSnapshot?],
                 pressureAtStep: [Int32] = [1],
+                statusLevelAtStep: [Int32?] = [nil],
                 failAllocAfter: Int? = nil
             ) {
                 self.snapshots = snapshots
                 self.pressureAtStep = pressureAtStep
+                self.statusLevelAtStep = statusLevelAtStep
                 self.failAllocAfter = failAllocAfter
             }
 
@@ -724,6 +731,15 @@ struct InsightsTests {
                     let idx = min(pressureIndex, pressureAtStep.count - 1)
                     pressureIndex += 1
                     return pressureAtStep[idx]
+                }
+            }
+
+            func readMemoryStatusLevel() -> Int32? {
+                lock.withLock {
+                    guard !statusLevelAtStep.isEmpty else { return nil }
+                    let idx = min(statusLevelIndex, statusLevelAtStep.count - 1)
+                    statusLevelIndex += 1
+                    return statusLevelAtStep[idx]
                 }
             }
 
@@ -751,14 +767,63 @@ struct InsightsTests {
         // 1) Snapshot unreadable -> returns nil.
         #expect(MemoryReclaimEngine.run(backend: FakeBackend(snapshots: [nil]), settleMs: 0) == nil)
 
-        // 2) Already under WARN pressure -> skips allocation entirely.
-        let highPressureBackend = FakeBackend(snapshots: [baseBefore, baseBefore], pressureAtStep: [2])
-        let skipped = try #require(MemoryReclaimEngine.run(backend: highPressureBackend, settleMs: 0))
+        // 2) True high pressure skips allocation: CRITICAL(4), statusLevel<=15%, or WARN(2) with tiny headroom.
+        let criticalBackend = FakeBackend(snapshots: [baseBefore, baseBefore], pressureAtStep: [4])
+        let skipped = try #require(MemoryReclaimEngine.run(backend: criticalBackend, settleMs: 0))
         #expect(skipped.stopReason == .alreadyUnderPressure)
         #expect(skipped.kind == .skippedHighPressure)
         #expect(skipped.pillText == "系统压力偏高")
         #expect(skipped.deltaSummary != nil && !skipped.tooltipText.isEmpty)
-        #expect(highPressureBackend.allocatedHandles.isEmpty)
+        #expect(criticalBackend.allocatedHandles.isEmpty)
+
+        let lowMarginBackend = FakeBackend(
+            snapshots: [baseBefore, baseBefore], pressureAtStep: [2], statusLevelAtStep: [12])
+        let lowMarginSkipped = try #require(MemoryReclaimEngine.run(backend: lowMarginBackend, settleMs: 0))
+        #expect(lowMarginSkipped.stopReason == .alreadyUnderPressure && lowMarginBackend.allocatedHandles.isEmpty)
+
+        let tinyHeadroom = MemoryReclaimSnapshot(
+            usedBytes: 47 * gib, totalBytes: 48 * gib, freeBytes: 128 * mib,
+            externalBytes: 128 * mib, purgeableBytes: 0, speculativeBytes: 0,
+            compressorBytes: 20 * gib, swapouts: 1_000
+        )
+        let warnNoHeadroomBackend = FakeBackend(
+            snapshots: [tinyHeadroom, tinyHeadroom], pressureAtStep: [2], statusLevelAtStep: [40])
+        let warnSkipped = try #require(MemoryReclaimEngine.run(backend: warnNoHeadroomBackend, settleMs: 0))
+        #expect(warnSkipped.stopReason == .alreadyUnderPressure && warnNoHeadroomBackend.allocatedHandles.isEmpty)
+
+        // 2b) WARN(2) with ample headroom & healthy statusLevel enters gentle reclaim mode and frees memory safely.
+        let warnBefore = MemoryReclaimSnapshot(
+            usedBytes: 39 * gib, totalBytes: 48 * gib, freeBytes: 512 * mib,
+            externalBytes: 7 * gib, purgeableBytes: 128 * mib, speculativeBytes: 0,
+            compressorBytes: 22 * gib, swapouts: 1_000
+        )
+        let warnAfter = MemoryReclaimSnapshot(
+            usedBytes: 36 * gib, totalBytes: 48 * gib, freeBytes: 3 * gib + 512 * mib,
+            externalBytes: 7 * gib, purgeableBytes: 0, speculativeBytes: 0,
+            compressorBytes: 23 * gib, swapouts: 1_000
+        )
+        let gentleBackend = FakeBackend(
+            snapshots: [warnBefore, warnBefore, warnBefore, warnAfter],
+            pressureAtStep: [2, 2, 2, 4],
+            statusLevelAtStep: [43, 42, 40, 38]
+        )
+        let gentleOutcome = try #require(MemoryReclaimEngine.run(backend: gentleBackend, settleMs: 0))
+        #expect(gentleOutcome.stopReason == .pressureWarning)
+        #expect(gentleOutcome.kind == .reclaimedUsed)
+        #expect(gentleOutcome.reclaimedUsedBytes == 3 * gib)
+        #expect(!gentleBackend.allocatedHandles.isEmpty)
+        #expect(gentleBackend.allocatedHandles == gentleBackend.deallocatedHandles)
+
+        // 2c) Gentle mode halts immediately if system memory status level drops to <= 15%.
+        let dropStatusBackend = FakeBackend(
+            snapshots: [warnBefore, warnBefore, warnAfter],
+            pressureAtStep: [2, 2, 2],
+            statusLevelAtStep: [35, 25, 14]
+        )
+        let dropOutcome = try #require(MemoryReclaimEngine.run(backend: dropStatusBackend, settleMs: 0))
+        #expect(dropOutcome.stopReason == .pressureWarning)
+        #expect(dropStatusBackend.allocatedHandles.count == 1)
+        #expect(dropStatusBackend.allocatedHandles == dropStatusBackend.deallocatedHandles)
 
         // 3) Reaches WARN after 2 chunks, deallocates all, reports genuine used memory reduction.
         let afterReclaimed = MemoryReclaimSnapshot(
@@ -838,8 +903,9 @@ struct InsightsTests {
         let liveSnap = try #require(liveBackend.readSnapshot())
         #expect(liveSnap.totalBytes == ProcessInfo.processInfo.physicalMemory)
         #expect(liveBackend.readPressureLevel() >= 1)
-        liveBackend.markPressureSourceTriggered()
-        #expect(liveBackend.readPressureLevel() == 2)
+        _ = liveBackend.readMemoryStatusLevel()
+        liveBackend.markPressureSourceTriggered(level: MemoryReclaimEngine.pressureCritical)
+        #expect(liveBackend.readPressureLevel() == MemoryReclaimEngine.pressureCritical)
         liveBackend.resetPressureSource()
         let handle = try #require(liveBackend.allocateAndTouch(bytes: 65_536))
         liveBackend.deallocate(handle: handle, bytes: 65_536)
