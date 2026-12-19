@@ -1,4 +1,3 @@
-import AppKit
 import Darwin
 import Foundation
 
@@ -113,6 +112,36 @@ enum StorageDeleteGuard {
         return standardized
     }
 
+    // 纯 Darwin 线程安全读取所有运行中 .app 的顶层包路径，避免后台线程触碰 NSWorkspace/CGS 引发竞态崩溃。
+    static func runningAppBundlePaths() -> Set<String> {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return [] }
+        var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
+        let status = list.withUnsafeMutableBytes { bytes in
+            size = bytes.count
+            return sysctl(&mib, 4, bytes.baseAddress, &size, nil, 0)
+        }
+        guard status == 0 else { return [] }
+        list.removeLast(list.count - size / stride)
+
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var result = Set<String>()
+        for entry in list {
+            let proc = entry.kp_proc
+            guard proc.p_stat != SZOMB, proc.p_pid > 1 else { continue }
+            let len = proc_pidpath(proc.p_pid, &pathBuf, UInt32(pathBuf.count))
+            guard len > 0 else { continue }
+            let exe = String(decoding: pathBuf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let appPath = InspectorFormat.revealPath(from: exe)
+            if appPath.hasSuffix(".app") {
+                result.insert(normalize(appPath))
+            }
+        }
+        return result
+    }
+
     static func validateDeletion(
         path rawPath: String,
         homePath: String = NSHomeDirectory(),
@@ -158,10 +187,10 @@ enum StorageDeleteGuard {
             let activeApps: Set<String>
             if let runningAppPaths {
                 activeApps = Set(runningAppPaths.map(normalize))
+            } else if FileManager.default.fileExists(atPath: normalized + "/Contents/Info.plist") {
+                activeApps = runningAppBundlePaths()
             } else {
-                activeApps = Set(
-                    NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path }.map(normalize)
-                )
+                activeApps = []
             }
             if activeApps.contains(normalized) || activeApps.contains(resolved) {
                 return .blocked("应用正在运行中，请先退出后再删除")
@@ -818,7 +847,7 @@ struct StorageCleanupExecutor: Sendable {
             try FileManager.default.removeItem(at: url)
         },
         runningAppsProvider: @escaping RunningAppsProvider = {
-            Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
+            StorageDeleteGuard.runningAppBundlePaths()
         }
     ) {
         self.homePath = homePath

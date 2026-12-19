@@ -1431,25 +1431,40 @@ final class CPUWatchdogController {
         }
         guard backgroundTask == nil else { return }
         isBackgroundPolling = true
-        backgroundTask = Task { @MainActor [weak self, backgroundSampler] in
+        backgroundTask = Task.detached(priority: .utility) { [weak self, backgroundSampler] in
             var first = true
-            while !Task.isCancelled, let self, self.isActivelyMonitoring, !self.monitorPollingActive {
+            while !Task.isCancelled {
+                let shouldContinue = await MainActor.run { [weak self] () -> (active: Bool, minInterval: Int) in
+                    guard let self, self.isActivelyMonitoring, !self.monitorPollingActive else {
+                        return (false, 60)
+                    }
+                    let minInterval = self.rules.filter(\.enabled).map(\.checkIntervalSeconds).min() ?? 60
+                    return (true, minInterval)
+                }
+                guard shouldContinue.active else { break }
+
                 let samples = await backgroundSampler.sample(reset: first)
                 guard !Task.isCancelled else { return }
                 if !first {
-                    self.evaluateSamples(samples, now: Date())
+                    let evaluatedAt = Date()
+                    await MainActor.run { [weak self] in
+                        self?.evaluateSamples(samples, now: evaluatedAt)
+                    }
                 }
-                let minInterval = self.rules.filter(\.enabled).map(\.checkIntervalSeconds).min() ?? 60
-                let stepSeconds = first ? 1 : max(2, min(minInterval, 15))
+                // 按规则最小检测周期动态拉长后台巡检间隔（上限 30s），并放宽 Timer Coalescing 容差以减少唤醒。
+                let stepSeconds = first ? 1 : max(2, min(shouldContinue.minInterval, 30))
+                let toleranceMs = first ? 50 : min(5_000, max(500, stepSeconds * 200))
                 first = false
                 do {
-                    try await Task.sleep(for: .seconds(stepSeconds), tolerance: .milliseconds(250))
+                    try await Task.sleep(for: .seconds(stepSeconds), tolerance: .milliseconds(toleranceMs))
                 } catch {
                     return
                 }
             }
-            self?.isBackgroundPolling = false
-            self?.backgroundTask = nil
+            await MainActor.run { [weak self] in
+                self?.isBackgroundPolling = false
+                self?.backgroundTask = nil
+            }
         }
     }
 

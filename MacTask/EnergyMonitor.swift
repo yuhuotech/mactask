@@ -48,6 +48,43 @@ enum PowerSourceKind: Equatable, Sendable {
     }
 }
 
+struct BatteryRuntimeEstimate: Equatable, Sendable {
+    enum Stage: Equatable, Sendable {
+        case systemWarmup
+        case blending
+        case steady
+
+        var label: String {
+            switch self {
+            case .systemWarmup: "初始参考系统值"
+            case .blending: "渐进融合中"
+            case .steady: "稳态估算"
+            }
+        }
+    }
+
+    let minutes: Int
+    let stage: Stage
+    let activeDischargeSeconds: TimeInterval
+    let smoothedWatts: Double?
+    let systemMinutes: Int?
+
+    var tooltipDetail: String {
+        var parts: [String] = ["渐进续航 \(EnergyFormat.durationMinutes(minutes))（\(stage.label)"]
+        if activeDischargeSeconds >= 60 {
+            parts[0] += " · 已放电 \(Int((activeDischargeSeconds / 60).rounded())) 分钟"
+        }
+        if let watts = smoothedWatts {
+            parts[0] += " · 平滑均耗 \(EnergyFormat.systemWatts(watts))"
+        }
+        parts[0] += "）"
+        if let sys = systemMinutes, sys > 0 {
+            parts.append("系统芯片原值 \(EnergyFormat.durationMinutes(sys))")
+        }
+        return parts.joined(separator: " ｜ ")
+    }
+}
+
 struct BatteryTelemetry: Equatable, Sendable {
     let levelPercent: Int
     let isCharging: Bool
@@ -60,6 +97,72 @@ struct BatteryTelemetry: Equatable, Sendable {
     let timeRemainingMinutes: Int?
     let cycleCount: Int?
     let healthPercent: Int?
+    let rawCurrentCapacityMAh: Int?
+    let voltageMV: Int?
+    let estimatedRuntime: BatteryRuntimeEstimate?
+
+    init(
+        levelPercent: Int,
+        isCharging: Bool,
+        externalConnected: Bool,
+        adapterWatts: Int?,
+        adapterName: String?,
+        systemPowerInWatts: Double?,
+        batteryPowerWatts: Double?,
+        systemLoadWatts: Double?,
+        timeRemainingMinutes: Int?,
+        cycleCount: Int?,
+        healthPercent: Int?,
+        rawCurrentCapacityMAh: Int? = nil,
+        voltageMV: Int? = nil,
+        estimatedRuntime: BatteryRuntimeEstimate? = nil
+    ) {
+        self.levelPercent = levelPercent
+        self.isCharging = isCharging
+        self.externalConnected = externalConnected
+        self.adapterWatts = adapterWatts
+        self.adapterName = adapterName
+        self.systemPowerInWatts = systemPowerInWatts
+        self.batteryPowerWatts = batteryPowerWatts
+        self.systemLoadWatts = systemLoadWatts
+        self.timeRemainingMinutes = timeRemainingMinutes
+        self.cycleCount = cycleCount
+        self.healthPercent = healthPercent
+        self.rawCurrentCapacityMAh = rawCurrentCapacityMAh
+        self.voltageMV = voltageMV
+        self.estimatedRuntime = estimatedRuntime
+    }
+
+    var remainingWattHours: Double? {
+        guard let mah = rawCurrentCapacityMAh, let mv = voltageMV, mah > 0, mv > 0 else { return nil }
+        return Double(mah) * Double(mv) / 1_000_000.0
+    }
+
+    var displayRemainingMinutes: Int? {
+        if !externalConnected, let est = estimatedRuntime?.minutes, est > 0 {
+            return est
+        }
+        return timeRemainingMinutes
+    }
+
+    func withEstimatedRuntime(_ estimate: BatteryRuntimeEstimate?) -> BatteryTelemetry {
+        BatteryTelemetry(
+            levelPercent: levelPercent,
+            isCharging: isCharging,
+            externalConnected: externalConnected,
+            adapterWatts: adapterWatts,
+            adapterName: adapterName,
+            systemPowerInWatts: systemPowerInWatts,
+            batteryPowerWatts: batteryPowerWatts,
+            systemLoadWatts: systemLoadWatts,
+            timeRemainingMinutes: timeRemainingMinutes,
+            cycleCount: cycleCount,
+            healthPercent: healthPercent,
+            rawCurrentCapacityMAh: rawCurrentCapacityMAh,
+            voltageMV: voltageMV,
+            estimatedRuntime: estimate
+        )
+    }
 
     var statusText: String {
         if isCharging {
@@ -72,7 +175,7 @@ struct BatteryTelemetry: Equatable, Sendable {
     }
 
     var compactBadgeText: String {
-        if !externalConnected, let mins = timeRemainingMinutes, mins > 0 {
+        if !externalConnected, let mins = displayRemainingMinutes, mins > 0 {
             return "电池 \(levelPercent)% · 剩 \(EnergyFormat.durationMinutes(mins))"
         }
         if isCharging {
@@ -109,6 +212,17 @@ struct SystemEnergyReading: Equatable, Sendable {
     func powerFraction(referenceWatts: Double = 60) -> Double? {
         guard let watts = systemPowerWatts, referenceWatts > 0 else { return nil }
         return min(1, max(0, watts / referenceWatts))
+    }
+
+    func withBattery(_ battery: BatteryTelemetry?) -> SystemEnergyReading {
+        SystemEnergyReading(
+            systemPowerWatts: systemPowerWatts,
+            powerSourceKind: powerSourceKind,
+            adapterInputWatts: adapterInputWatts,
+            battery: battery,
+            thermalState: thermalState,
+            isLowPowerModeEnabled: isLowPowerModeEnabled
+        )
     }
 
     static func compose(
@@ -267,6 +381,13 @@ enum EnergyFormat {
 
 protocol SystemEnergyReadingProvider: Sendable {
     func read() -> SystemEnergyReading
+    func readBatteryOnly() -> BatteryTelemetry?
+}
+
+extension SystemEnergyReadingProvider {
+    func readBatteryOnly() -> BatteryTelemetry? {
+        read().battery
+    }
 }
 
 enum SMCValueDecoder {
@@ -456,6 +577,14 @@ enum AppleSmartBatteryParser {
             healthPercent = nil
         }
 
+        let rawCurrentCapacityMAh =
+            (signedInt64(props["AppleRawCurrentCapacity"])
+            ?? signedInt64(batteryData?["AppleRawCurrentCapacity"])
+            ?? signedInt64(batteryData?["RemainingCapacity"]))
+            .flatMap { $0 > 0 ? Int($0) : nil }
+        let validVoltageMV = (voltageMV ?? signedInt64(props["AppleRawBatteryVoltage"]))
+            .flatMap { $0 > 0 ? Int($0) : nil }
+
         return BatteryTelemetry(
             levelPercent: levelPercent,
             isCharging: isCharging,
@@ -467,7 +596,9 @@ enum AppleSmartBatteryParser {
             systemLoadWatts: systemLoadWatts,
             timeRemainingMinutes: timeRemainingMinutes,
             cycleCount: cycleCount,
-            healthPercent: healthPercent
+            healthPercent: healthPercent,
+            rawCurrentCapacityMAh: rawCurrentCapacityMAh,
+            voltageMV: validVoltageMV
         )
     }
 
@@ -495,6 +626,10 @@ struct LiveSystemEnergyReader: SystemEnergyReadingProvider {
             thermalState: EnergyThermalState(info.thermalState),
             isLowPowerModeEnabled: info.isLowPowerModeEnabled
         )
+    }
+
+    func readBatteryOnly() -> BatteryTelemetry? {
+        AppleSmartBatteryParser.readLive()
     }
 }
 
@@ -606,5 +741,222 @@ struct EnergyWindowTracker: Sendable {
         guard span > 0, b.energyNJ >= a.energyNJ else { return Double(a.energyNJ) }
         let ratio = min(1, max(0, target.timeIntervalSince(a.time) / span))
         return Double(a.energyNJ) + Double(b.energyNJ - a.energyNJ) * ratio
+    }
+}
+
+// 三阶段渐进式电池续航估算器：
+// 0~2m 参考系统芯片值 -> 2~15m 与抗脉冲渐进 EMA 平滑功耗融合 -> >=15m 叠加长期库仑计掉电速率校准，并隔离休眠断层。
+struct BatteryRuntimeEstimator: Sendable {
+    private struct CapacityAnchor: Sendable {
+        let activeTime: TimeInterval
+        let remainingWh: Double
+    }
+
+    static let warmupDuration: TimeInterval = 120
+    static let steadyDuration: TimeInterval = 900
+    static let maxContinuousGap: TimeInterval = 180
+    static let longTermWindow: TimeInterval = 1_800
+    static let minLongTermSpan: TimeInterval = 600
+
+    private(set) var activeDischargeSeconds: TimeInterval = 0
+    private var lastSampleTime: Date?
+    private var recentPowers: [Double] = []
+    private var emaWatts: Double?
+    private var capacityAnchors: [CapacityAnchor] = []
+    private var lastRawMinutes: Double?
+
+    var recommendedSamplingInterval: TimeInterval {
+        if activeDischargeSeconds == 0 && lastSampleTime == nil {
+            return 60
+        }
+        if activeDischargeSeconds < Self.warmupDuration {
+            return 15
+        }
+        if activeDischargeSeconds < Self.steadyDuration {
+            return 30
+        }
+        return 60
+    }
+
+    mutating func reset() {
+        activeDischargeSeconds = 0
+        lastSampleTime = nil
+        recentPowers.removeAll(keepingCapacity: true)
+        emaWatts = nil
+        capacityAnchors.removeAll(keepingCapacity: true)
+        lastRawMinutes = nil
+    }
+
+    mutating func handleSleepInterruption() {
+        // 休眠期间不累计放电时长，清除瞬态缓冲和旧锚点，防止把合盖低功耗算进平均耗电造成续航虚标。
+        lastSampleTime = nil
+        recentPowers.removeAll(keepingCapacity: true)
+        capacityAnchors.removeAll(keepingCapacity: true)
+    }
+
+    mutating func update(battery: BatteryTelemetry?, now: Date) -> BatteryRuntimeEstimate? {
+        guard let battery, !battery.externalConnected, !battery.isCharging else {
+            reset()
+            return nil
+        }
+
+        let dt: TimeInterval
+        if let prev = lastSampleTime {
+            let rawDt = now.timeIntervalSince(prev)
+            if rawDt < 0 {
+                lastSampleTime = now
+                dt = 0
+            } else if rawDt > Self.maxContinuousGap {
+                // 跨休眠或长时中断：不将断层时间计入放电时长，并重置容量掉电锚点。
+                handleSleepInterruption()
+                lastSampleTime = now
+                dt = 0
+            } else {
+                activeDischargeSeconds += rawDt
+                lastSampleTime = now
+                dt = rawDt
+            }
+        } else {
+            lastSampleTime = now
+            dt = 0
+        }
+
+        // 1. 提取当前真实放电功率，先做 3 点中位数抑制 5~15 秒突发尖峰，再做渐进时间常数 EMA。
+        if let rawPower = dischargePowerWatts(from: battery) {
+            recentPowers.append(rawPower)
+            if recentPowers.count > 3 {
+                recentPowers.removeFirst(recentPowers.count - 3)
+            }
+            let filtered = median(recentPowers)
+            if let existing = emaWatts, dt > 0 {
+                let tau = min(300.0, max(60.0, 60.0 + 0.3 * activeDischargeSeconds))
+                let beta = 1.0 - exp(-dt / tau)
+                emaWatts = existing + (filtered - existing) * beta
+            } else {
+                emaWatts = filtered
+            }
+        }
+
+        // 2. 记录物理剩余能量锚点，用于稳态期计算真实库仑计长期掉电速率。
+        let remainingWh = battery.remainingWattHours
+        if let remWh = remainingWh {
+            if let last = capacityAnchors.last {
+                if activeDischargeSeconds - last.activeTime >= 30 {
+                    capacityAnchors.append(CapacityAnchor(activeTime: activeDischargeSeconds, remainingWh: remWh))
+                }
+            } else {
+                capacityAnchors.append(CapacityAnchor(activeTime: activeDischargeSeconds, remainingWh: remWh))
+            }
+            let anchorCutoff = activeDischargeSeconds - Self.longTermWindow
+            if let firstInside = capacityAnchors.firstIndex(where: { $0.activeTime > anchorCutoff }) {
+                let keepFrom = max(0, firstInside - 1)
+                if keepFrom > 0 { capacityAnchors.removeFirst(keepFrom) }
+            }
+        }
+
+        // 3. 确定当前阶段与有效功耗。
+        let stage: BatteryRuntimeEstimate.Stage
+        if activeDischargeSeconds < Self.warmupDuration {
+            stage = .systemWarmup
+        } else if activeDischargeSeconds < Self.steadyDuration {
+            stage = .blending
+        } else {
+            stage = .steady
+        }
+
+        let longTermWatts = computeLongTermWatts(currentWh: remainingWh)
+        let effectiveWatts: Double?
+        if stage == .steady, let longW = longTermWatts, let ema = emaWatts {
+            effectiveWatts = 0.6 * longW + 0.4 * ema
+        } else {
+            effectiveWatts = emaWatts ?? longTermWatts
+        }
+
+        let modelMinutes: Double?
+        if let remWh = remainingWh, let watts = effectiveWatts, watts >= 0.5 {
+            modelMinutes = min(1_800, max(1, (remWh / watts) * 60.0))
+        } else {
+            modelMinutes = nil
+        }
+
+        let sysMinutes = battery.timeRemainingMinutes.map(Double.init)
+        let rawMinutes: Double?
+        switch stage {
+        case .systemWarmup:
+            rawMinutes = sysMinutes ?? modelMinutes
+        case .blending:
+            let alpha = min(
+                1.0,
+                max(
+                    0.0,
+                    (activeDischargeSeconds - Self.warmupDuration) / (Self.steadyDuration - Self.warmupDuration)))
+            if let sys = sysMinutes, let model = modelMinutes {
+                rawMinutes = (1.0 - alpha) * sys + alpha * model
+            } else {
+                rawMinutes = modelMinutes ?? sysMinutes
+            }
+        case .steady:
+            rawMinutes = modelMinutes ?? sysMinutes
+        }
+
+        guard let targetRaw = rawMinutes else { return nil }
+
+        // 4. 输出限速防抖：限制单次变化速率，避免负载波动时续航数字剧烈跳跃。
+        let stabilizedRaw: Double
+        if let prev = lastRawMinutes, dt > 0 {
+            let maxDelta = max(3.0, (dt / 60.0) * 12.0)
+            let delta = targetRaw - prev
+            if abs(delta) > maxDelta {
+                stabilizedRaw = prev + (delta > 0 ? maxDelta : -maxDelta)
+            } else {
+                stabilizedRaw = targetRaw
+            }
+        } else {
+            stabilizedRaw = targetRaw
+        }
+        lastRawMinutes = stabilizedRaw
+
+        let displayMinutes = Self.roundForDisplay(stabilizedRaw)
+        return BatteryRuntimeEstimate(
+            minutes: displayMinutes,
+            stage: stage,
+            activeDischargeSeconds: activeDischargeSeconds,
+            smoothedWatts: effectiveWatts,
+            systemMinutes: battery.timeRemainingMinutes
+        )
+    }
+
+    static func roundForDisplay(_ rawMinutes: Double) -> Int {
+        let clamped = max(1, rawMinutes)
+        if clamped > 60 {
+            return max(60, Int((clamped / 5.0).rounded()) * 5)
+        }
+        return Int(clamped.rounded())
+    }
+
+    private func dischargePowerWatts(from battery: BatteryTelemetry) -> Double? {
+        if let batW = battery.batteryPowerWatts, batW.isFinite {
+            let mag = abs(batW)
+            if (0.5...200.0).contains(mag) { return mag }
+        }
+        if let loadW = battery.systemLoadWatts, loadW.isFinite, (0.5...200.0).contains(loadW) {
+            return loadW
+        }
+        return nil
+    }
+
+    private func computeLongTermWatts(currentWh: Double?) -> Double? {
+        guard let currentWh, let oldest = capacityAnchors.first else { return nil }
+        let span = activeDischargeSeconds - oldest.activeTime
+        guard span >= Self.minLongTermSpan else { return nil }
+        let consumedWh = oldest.remainingWh - currentWh
+        guard consumedWh >= 0.3 else { return nil }
+        let watts = consumedWh / (span / 3_600.0)
+        return (0.5...200.0).contains(watts) ? watts : nil
+    }
+
+    private func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
     }
 }

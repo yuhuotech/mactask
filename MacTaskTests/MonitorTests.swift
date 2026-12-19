@@ -180,4 +180,61 @@ struct MonitorTests {
         monitor.requestSearchFocus()
         #expect(monitor.searchFocusToken == beforeToken + 1)
     }
+
+    @MainActor @Test func screenSleepPausesAllPollingAndResumesWithoutClearingRows() async throws {
+        let center = NotificationCenter()
+        let monitor = Monitor(mainOcclusionGrace: .zero, workspaceNotificationCenter: center)
+        defer { monitor.setSleeping(true) }
+        monitor.setVisible(.main, true)
+        try await waitUntil { monitor.snapshot.cpu != nil && !monitor.snapshot.rows.isEmpty }
+        let savedRowCount = monitor.snapshot.rows.count
+        #expect(monitor.isStatusPollingActive)
+        #expect(monitor.isPollingActive)
+
+        // 通过真实通知中心触发熄屏/亮屏与休眠/唤醒回调，验证通知绑定与零唤醒暂停逻辑。
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        #expect(monitor.isScreenAsleep)
+        #expect(!monitor.isStatusPollingActive)
+        #expect(!monitor.isPollingActive)
+        #expect(!monitor.mainVisible)
+        #expect(monitor.snapshot.rows.count == savedRowCount)
+
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!monitor.isScreenAsleep)
+        #expect(monitor.isStatusPollingActive)
+        #expect(monitor.isPollingActive)
+        #expect(monitor.mainVisible)
+
+        // 若处于整机休眠中，仅亮屏事件不会提前重启轮询。
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(monitor.isSleeping)
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(!monitor.isStatusPollingActive)
+        #expect(!monitor.isPollingActive)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(!monitor.isSleeping)
+        #expect(monitor.isStatusPollingActive)
+
+        // 验证常驻省电节拍策略四档参数：首帧快速出数、可见适度合并、常驻宽松合并、低电量降频至 2s。
+        let firstCadence = Monitor.statusPollingCadence(first: true, uiVisible: false, lowPowerMode: true)
+        #expect(firstCadence.interval == .seconds(1) && firstCadence.tolerance == .milliseconds(20))
+        let visibleCadence = Monitor.statusPollingCadence(first: false, uiVisible: true, lowPowerMode: true)
+        #expect(visibleCadence.interval == .seconds(1) && visibleCadence.tolerance == .milliseconds(250))
+        let idleCadence = Monitor.statusPollingCadence(first: false, uiVisible: false, lowPowerMode: false)
+        #expect(idleCadence.interval == .seconds(1) && idleCadence.tolerance == .milliseconds(350))
+        let lowPowerCadence = Monitor.statusPollingCadence(first: false, uiVisible: false, lowPowerMode: true)
+        #expect(lowPowerCadence.interval == .seconds(2) && lowPowerCadence.tolerance == .milliseconds(600))
+
+        // 验证 DashboardSection 属性与 selectSection(.cpu) / markProcessTerminated 全路径。
+        #expect(DashboardSection.allCases.allSatisfy { $0.id == $0 && !$0.symbol.isEmpty })
+        monitor.selectSection(.memory)
+        monitor.selectSection(.cpu)
+        #expect(monitor.section == .cpu && monitor.order.column == .cpu)
+        let dummy = row(777, 10, 100)
+        monitor.apply(Snapshot(rows: [dummy]))
+        monitor.selection = dummy.id
+        monitor.markProcessTerminated(pid: 777, expectedStartMicros: nil, message: "已结束")
+        #expect(monitor.snapshot.rows.isEmpty && monitor.selection == nil)
+    }
 }

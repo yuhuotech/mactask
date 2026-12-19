@@ -392,6 +392,7 @@ struct Dashboard: View {
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .help(reading?.battery?.estimatedRuntime?.tooltipDetail ?? "系统实时电源与电池遥测")
                     }
                 }
                 Spacer(minLength: 12)
@@ -709,6 +710,9 @@ struct Dashboard: View {
         var parts: [String] = []
         if let battery = reading.battery {
             parts.append("\(battery.statusText) \(battery.levelPercent)%")
+            if !battery.externalConnected, let mins = battery.displayRemainingMinutes, mins > 0 {
+                parts.append("剩 \(EnergyFormat.durationMinutes(mins))")
+            }
             if let inputW = reading.adapterInputWatts, battery.externalConnected {
                 parts.append("输入 \(EnergyFormat.systemWatts(inputW))")
             }

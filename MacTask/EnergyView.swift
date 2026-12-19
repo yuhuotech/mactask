@@ -83,12 +83,13 @@ struct EnergyMenuCard: View {
                     EnergyFormat.systemWatts(inputW)
                 )
             }
-            if !battery.externalConnected, let mins = battery.timeRemainingMinutes, mins > 0 {
+            if !battery.externalConnected {
+                let mins = battery.displayRemainingMinutes
                 return (
                     "续航",
                     battery.levelPercent <= 20 ? "battery.25" : "battery.75",
                     battery.levelPercent <= 20 ? .orange : accent,
-                    EnergyFormat.durationMinutes(mins)
+                    mins.map(EnergyFormat.durationMinutes) ?? "估算中"
                 )
             }
             return (

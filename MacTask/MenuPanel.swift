@@ -38,9 +38,16 @@ struct MenuPanel: View {
                     MenuNetworkCompactCard(status: monitor.status)
                 }
 
+                let energyHelpText: String = {
+                    if let detail = snapshot.energy?.battery?.estimatedRuntime?.tooltipDetail {
+                        return "\(detail)\n点击在主窗口查看整机功率与 1h 累计能耗"
+                    }
+                    return "在主窗口查看整机功率与 1h 累计能耗"
+                }()
+
                 MenuDualCardTile(
                     accent: Theme.energyAccent(level: snapshot.energy?.loadLevel ?? .normal, scheme: scheme),
-                    helpText: "在主窗口查看整机功率与 1h 累计能耗",
+                    helpText: energyHelpText,
                     action: {
                         monitor.selectSection(.energy)
                         onOpenMain()

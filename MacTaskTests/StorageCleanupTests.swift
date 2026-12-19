@@ -80,6 +80,9 @@ struct StorageCleanupTests {
             ).isAllowed)
         #expect(StorageDeleteMode.moveToTrash.label == "移入废纸篓")
         #expect(StorageDeleteMode.deletePermanently.label == "直接彻底删除")
+        // 线程安全 Darwin 枚举运行中 .app 路径冒烟测试（不触碰 AppKit/CGS）。
+        let liveApps = StorageDeleteGuard.runningAppBundlePaths()
+        #expect(liveApps.allSatisfy { $0.hasSuffix(".app") })
     }
 
     @Test func cleanupEngineScansAllSixCategoriesRespectsSafetyAndFDA() throws {

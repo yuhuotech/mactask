@@ -1133,4 +1133,236 @@ struct EnergyAndWatchdogTests {
         #expect(selfBg.cpu != nil)
         #expect(selfBg.executablePath != nil)
     }
+
+    // MARK: - 渐进式续航估算器与零新增定时器搭车采样
+
+    @Test func batteryRuntimeEstimatorProgressiveStagesSpikeRejectionAndSleepIsolation() throws {
+        func makeBattery(
+            level: Int = 50,
+            external: Bool = false,
+            charging: Bool = false,
+            batWatts: Double? = -6.0,
+            sysLoadWatts: Double? = 6.0,
+            sysMinutes: Int? = 200,
+            rawMAh: Int? = 2_000,
+            voltageMV: Int? = 12_000
+        ) -> BatteryTelemetry {
+            BatteryTelemetry(
+                levelPercent: level,
+                isCharging: charging,
+                externalConnected: external,
+                adapterWatts: external ? 67 : nil,
+                adapterName: nil,
+                systemPowerInWatts: external ? 20 : nil,
+                batteryPowerWatts: batWatts,
+                systemLoadWatts: sysLoadWatts,
+                timeRemainingMinutes: sysMinutes,
+                cycleCount: 100,
+                healthPercent: 95,
+                rawCurrentCapacityMAh: rawMAh,
+                voltageMV: voltageMV
+            )
+        }
+
+        // 1. BatteryTelemetry 物理能量解析与展示取整规则。
+        let parsedRaw = try #require(
+            AppleSmartBatteryParser.parse([
+                "CurrentCapacity": 55,
+                "MaxCapacity": 100,
+                "IsCharging": false,
+                "ExternalConnected": false,
+                "AppleRawCurrentCapacity": 2500,
+                "Voltage": 12000,
+                "AvgTimeToEmpty": 180,
+                "PowerTelemetryData": ["BatteryPower": -6000, "SystemLoad": 6000],
+            ])
+        )
+        #expect(parsedRaw.rawCurrentCapacityMAh == 2500)
+        #expect(parsedRaw.voltageMV == 12000)
+        #expect(parsedRaw.remainingWattHours == 30.0)
+        #expect(parsedRaw.displayRemainingMinutes == 180)
+        let estSample = BatteryRuntimeEstimate(
+            minutes: 245, stage: .blending, activeDischargeSeconds: 420, smoothedWatts: 7.3, systemMinutes: 180)
+        let withEst = parsedRaw.withEstimatedRuntime(estSample)
+        #expect(withEst.displayRemainingMinutes == 245)
+        #expect(withEst.compactBadgeText == "电池 55% · 剩 4h 5m")
+        #expect(estSample.tooltipDetail.contains("4h 5m"))
+        #expect(estSample.tooltipDetail.contains("渐进融合中"))
+        #expect(estSample.tooltipDetail.contains("系统芯片原值 3h"))
+        #expect(BatteryRuntimeEstimate.Stage.systemWarmup.label == "初始参考系统值")
+        #expect(BatteryRuntimeEstimate.Stage.steady.label == "稳态估算")
+
+        #expect(BatteryRuntimeEstimator.roundForDisplay(0) == 1)
+        #expect(BatteryRuntimeEstimator.roundForDisplay(42.6) == 43)
+        #expect(BatteryRuntimeEstimator.roundForDisplay(60.2) == 60)
+        #expect(BatteryRuntimeEstimator.roundForDisplay(142.4) == 140)
+        #expect(BatteryRuntimeEstimator.roundForDisplay(143.0) == 145)
+
+        // 2. 插电 / 充电 / nil 电池均重置状态，初始采样节拍为 60s。
+        var estimator = BatteryRuntimeEstimator()
+        let t0 = Date(timeIntervalSince1970: 50_000)
+        #expect(estimator.recommendedSamplingInterval == 60)
+        let nilRes = estimator.update(battery: nil, now: t0)
+        #expect(nilRes == nil)
+        let extRes = estimator.update(battery: makeBattery(external: true), now: t0)
+        #expect(extRes == nil)
+        let chgRes = estimator.update(battery: makeBattery(external: false, charging: true), now: t0)
+        #expect(chgRes == nil)
+
+        // 3. 第一阶段 (0~120s)：初始参考系统值，采样节拍切换为 15s；无系统值时回退模型。
+        let firstRaw = estimator.update(
+            battery: makeBattery(batWatts: -6.0, sysMinutes: 180, rawMAh: 2_000), now: t0)
+        let first = try #require(firstRaw)
+        #expect(first.stage == .systemWarmup)
+        #expect(first.minutes == 180)
+        #expect(estimator.recommendedSamplingInterval == 15)
+
+        // 逆向时间戳容错不崩溃。
+        _ = estimator.update(
+            battery: makeBattery(batWatts: -6.0, sysMinutes: 180, rawMAh: 2_000), now: t0.addingTimeInterval(-5))
+        #expect(estimator.activeDischargeSeconds == 0)
+
+        // 突发 45W 瞬时尖峰（单点脉冲），3 点中位数滤波应将其抑制掉，不拉崩平滑功率。
+        _ = estimator.update(
+            battery: makeBattery(batWatts: -45.0, sysMinutes: 180, rawMAh: 1_995), now: t0.addingTimeInterval(30))
+        let afterSpikeRaw = estimator.update(
+            battery: makeBattery(batWatts: -6.0, sysMinutes: 180, rawMAh: 1_990),
+            now: t0.addingTimeInterval(60))
+        let afterSpike = try #require(afterSpikeRaw)
+        #expect(afterSpike.stage == .systemWarmup)
+        #expect((afterSpike.smoothedWatts ?? 99) < 8.0)
+
+        // 4. 第二阶段 (120~900s)：渐进融合，采样节拍放缓至 30s；限速防抖约束单步剧烈跳变。
+        var t = t0.addingTimeInterval(60)
+        var currentMAh = 1_990
+        var lastEstimate = afterSpike
+        // 持续稳定 6W 放电，物理剩余能量约 24 Wh -> 理论 240 分钟，而系统芯片偏保守报 150 分钟。
+        for _ in 0..<10 {
+            t = t.addingTimeInterval(30)
+            currentMAh -= 4
+            let stepEst = estimator.update(
+                battery: makeBattery(batWatts: -6.0, sysMinutes: 150, rawMAh: currentMAh, voltageMV: 12_000),
+                now: t
+            )
+            lastEstimate = try #require(stepEst)
+        }
+        #expect(lastEstimate.stage == .blending)
+        #expect(estimator.recommendedSamplingInterval == 30)
+        #expect(lastEstimate.minutes > 150 && lastEstimate.minutes < 245)
+
+        // 5. 第三阶段 (>=900s)：稳态叠加 60% 长期库仑计掉电速率 + 40% EMA，采样节拍放缓至 60s。
+        // 模拟实际掉电速率约 9W（每分钟掉 12.5 mAh @ 12V -> 0.15 Wh/min = 9W），而瞬时传感器报 6W、系统报 100m。
+        for _ in 0..<18 {
+            t = t.addingTimeInterval(60)
+            currentMAh = max(400, currentMAh - 13)
+            let stepEst = estimator.update(
+                battery: makeBattery(batWatts: -6.0, sysMinutes: 100, rawMAh: currentMAh, voltageMV: 12_000),
+                now: t
+            )
+            lastEstimate = try #require(stepEst)
+        }
+        #expect(lastEstimate.stage == .steady)
+        #expect(estimator.recommendedSamplingInterval == 60)
+        // 稳态有效功率应介于 EMA (6W) 与长期库仑计 (~9.3W) 之间，且显著高于单纯 6W。
+        let steadyWatts = try #require(lastEstimate.smoothedWatts)
+        #expect(steadyWatts > 7.2 && steadyWatts < 9.8)
+
+        // 6. 休眠断层隔离：时间跳跃 1800s (> 180s) 不计入 activeDischargeSeconds，不污染耗电速率。
+        let activeBeforeSleep = estimator.activeDischargeSeconds
+        let afterGapRaw = estimator.update(
+            battery: makeBattery(batWatts: -6.0, sysMinutes: 140, rawMAh: currentMAh - 5, voltageMV: 12_000),
+            now: t.addingTimeInterval(1_800)
+        )
+        let afterGap = try #require(afterGapRaw)
+        #expect(afterGap.activeDischargeSeconds == activeBeforeSleep)
+        estimator.handleSleepInterruption()
+        #expect(estimator.activeDischargeSeconds == activeBeforeSleep)
+
+        // 7. 系统值为 nil 时使用 systemLoadWatts 回退模型；两者皆无时返回 nil。
+        var fallbackEstimator = BatteryRuntimeEstimator()
+        let fallbackRaw = fallbackEstimator.update(
+            battery: makeBattery(
+                batWatts: nil, sysLoadWatts: 8.0, sysMinutes: nil, rawMAh: 2_000, voltageMV: 12_000),
+            now: t0
+        )
+        let fallbackEst = try #require(fallbackRaw)
+        #expect(fallbackEst.minutes == 180)
+        #expect(fallbackEst.systemMinutes == nil)
+        #expect(!fallbackEst.tooltipDetail.contains("系统芯片原值"))
+
+        var emptyEstimator = BatteryRuntimeEstimator()
+        let emptyRaw = emptyEstimator.update(
+            battery: makeBattery(
+                batWatts: nil, sysLoadWatts: nil, sysMinutes: nil, rawMAh: nil, voltageMV: nil),
+            now: t0
+        )
+        #expect(emptyRaw == nil)
+    }
+
+    @Test func systemSamplerPiggybacksBatteryRuntimeAndThrottlesReads() async throws {
+        final class CountingBatteryEnergyReader: SystemEnergyReadingProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var fullReadCount = 0
+            private(set) var batteryOnlyReadCount = 0
+
+            private func sampleBattery() -> BatteryTelemetry {
+                BatteryTelemetry(
+                    levelPercent: 60,
+                    isCharging: false,
+                    externalConnected: false,
+                    adapterWatts: nil,
+                    adapterName: nil,
+                    systemPowerInWatts: nil,
+                    batteryPowerWatts: -6.0,
+                    systemLoadWatts: 6.0,
+                    timeRemainingMinutes: 190,
+                    cycleCount: 80,
+                    healthPercent: 96,
+                    rawCurrentCapacityMAh: 2_000,
+                    voltageMV: 12_000
+                )
+            }
+
+            func read() -> SystemEnergyReading {
+                lock.withLock { fullReadCount += 1 }
+                return SystemEnergyReading.compose(
+                    smcSystemWatts: 6.2, smcAdapterWatts: nil, battery: sampleBattery(),
+                    thermalState: .nominal, isLowPowerModeEnabled: false)
+            }
+
+            func readBatteryOnly() -> BatteryTelemetry? {
+                lock.withLock { batteryOnlyReadCount += 1 }
+                return sampleBattery()
+            }
+        }
+
+        let reader = CountingBatteryEnergyReader()
+        let sampler = SystemSampler(energyReader: reader)
+        let t0 = Date(timeIntervalSince1970: 80_000)
+
+        // 首帧 status 搭车读取 1 次单节点电池（不触发完整 SMC 读取）。
+        _ = await sampler.status(reset: true, now: t0)
+        #expect(reader.batteryOnlyReadCount == 1)
+        #expect(reader.fullReadCount == 0)
+
+        // 5 秒内再次 status：按 15s 预热节拍节流，不重复访问 IOKit 电池节点。
+        _ = await sampler.status(reset: false, now: t0.addingTimeInterval(5))
+        #expect(reader.batteryOnlyReadCount == 1)
+
+        // 满 16 秒后再次 status：放行第 2 次搭车采样。
+        _ = await sampler.status(reset: false, now: t0.addingTimeInterval(16))
+        #expect(reader.batteryOnlyReadCount == 2)
+
+        // 打开面板触发完整 sample 时，返回快照已自动挂载同源的渐进续航估算。
+        let snap = await sampler.sample(reset: true, now: t0.addingTimeInterval(30))
+        #expect(reader.fullReadCount == 1)
+        let est = try #require(snap.energy?.battery?.estimatedRuntime)
+        #expect(est.minutes == 190)
+        #expect(est.stage == .systemWarmup)
+
+        // 整机休眠重置后，下一次 status 会重新建立 1h 窗口与电池采样锚点。
+        await sampler.handleSystemSleep()
+        _ = await sampler.status(reset: true, now: t0.addingTimeInterval(3_600))
+        #expect(reader.batteryOnlyReadCount == 3)
+    }
 }

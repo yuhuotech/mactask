@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import os
 
 enum DashboardSection: String, CaseIterable, Identifiable, Equatable, Sendable {
     case cpu = "CPU"
@@ -65,27 +66,41 @@ final class Monitor: NSObject {
     var onSleepStateChange: ((Bool) -> Void)?
     private let sampler = SystemSampler()
     private let mainOcclusionGrace: Duration
+    private let visibleSurfaceFlag = OSAllocatedUnfairLock(initialState: false)
     private var visible: Set<Surface> = []
     private var sleeping = false
+    private var screenAsleep = false
     private var polling: Task<Void, Never>?
     private var mainHideTask: Task<Void, Never>?
     private var statusPolling: Task<Void, Never>?
 
-    var isPollingActive: Bool { polling != nil && !sleeping }
+    private var isPowerPaused: Bool { sleeping || screenAsleep }
+    var isPollingActive: Bool { polling != nil && !isPowerPaused }
+    var isStatusPollingActive: Bool { statusPolling != nil && !isPowerPaused }
     var isSleeping: Bool { sleeping }
+    var isScreenAsleep: Bool { screenAsleep }
 
-    init(mainOcclusionGrace: Duration = .seconds(15)) {
+    init(
+        mainOcclusionGrace: Duration = .seconds(15),
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
+    ) {
         self.mainOcclusionGrace = mainOcclusionGrace
         super.init()
-        let center = NSWorkspace.shared.notificationCenter
-        center.addObserver(
+        workspaceNotificationCenter.addObserver(
             self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotificationCenter.addObserver(
+            self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotificationCenter.addObserver(
+            self, selector: #selector(screenDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspaceNotificationCenter.addObserver(
+            self, selector: #selector(screenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         startStatusPolling()
     }
 
     @objc private func willSleep() { setSleeping(true) }
     @objc private func didWake() { setSleeping(false) }
+    @objc private func screenDidSleep() { setScreenAsleep(true) }
+    @objc private func screenDidWake() { setScreenAsleep(false) }
 
     func setVisible(_ surface: Surface, _ shown: Bool) {
         if surface == .main {
@@ -93,7 +108,7 @@ final class Monitor: NSObject {
                 mainHideTask?.cancel()
                 mainHideTask = nil
                 visible.insert(.main)
-            } else if !isMainWindowOpen || sleeping || mainOcclusionGrace == .zero {
+            } else if !isMainWindowOpen || isPowerPaused || mainOcclusionGrace == .zero {
                 mainHideTask?.cancel()
                 mainHideTask = nil
                 visible.remove(.main)
@@ -110,7 +125,7 @@ final class Monitor: NSObject {
                         guard let self else { return }
                         self.mainHideTask = nil
                         self.visible.remove(.main)
-                        self.mainVisible = false
+                        self.syncVisibleState()
                         self.updatePolling()
                     }
                 }
@@ -121,7 +136,32 @@ final class Monitor: NSObject {
         } else {
             visible.remove(surface)
         }
-        mainVisible = visible.contains(.main) && !sleeping
+        syncVisibleState()
+        updatePolling()
+    }
+
+    private func syncVisibleState() {
+        let hasVisible = !visible.isEmpty
+        visibleSurfaceFlag.withLock { $0 = hasVisible }
+        mainVisible = visible.contains(.main) && !isPowerPaused
+    }
+
+    func setScreenAsleep(_ value: Bool) {
+        guard screenAsleep != value else { return }
+        screenAsleep = value
+        if screenAsleep {
+            mainHideTask?.cancel()
+            mainHideTask = nil
+            statusPolling?.cancel()
+            statusPolling = nil
+            let wasActive = polling != nil
+            polling?.cancel()
+            polling = nil
+            if wasActive { onPollingStateChange?(false) }
+        } else if !sleeping {
+            startStatusPolling()
+        }
+        syncVisibleState()
         updatePolling()
     }
 
@@ -139,10 +179,13 @@ final class Monitor: NSObject {
             history = []
             energyHistory = []
             updateStatus(StatusReading())
-        } else {
+            Task.detached(priority: .utility) { [sampler] in
+                await sampler.handleSystemSleep()
+            }
+        } else if !screenAsleep {
             startStatusPolling()
         }
-        mainVisible = visible.contains(.main) && !sleeping
+        syncVisibleState()
         onSleepStateChange?(sleeping)
         updatePolling()
     }
@@ -198,21 +241,53 @@ final class Monitor: NSObject {
         onStatusChange?(reading)
     }
 
+    nonisolated static func statusPollingCadence(
+        first: Bool,
+        uiVisible: Bool,
+        lowPowerMode: Bool
+    ) -> (interval: Duration, tolerance: Duration) {
+        if first {
+            return (.seconds(1), .milliseconds(20))
+        }
+        if uiVisible {
+            return (.seconds(1), .milliseconds(250))
+        }
+        if lowPowerMode {
+            return (.seconds(2), .milliseconds(600))
+        }
+        return (.seconds(1), .milliseconds(350))
+    }
+
     private func startStatusPolling() {
-        statusPolling = Task { [weak self, sampler] in
+        guard statusPolling == nil, !isPowerPaused else { return }
+        let initialKey = status.displayKey
+        statusPolling = Task.detached(priority: .utility) { [weak self, sampler, visibleSurfaceFlag] in
             var first = true
+            var lastPublishedKey = initialKey
             while !Task.isCancelled, self != nil {
                 let reading = await sampler.status(reset: first)
                 guard !Task.isCancelled else { return }
-                self?.updateStatus(reading)
-                let waitTolerance: Duration = first ? .milliseconds(20) : .milliseconds(100)
+                let key = reading.displayKey
+                if key != lastPublishedKey {
+                    lastPublishedKey = key
+                    await MainActor.run { [weak self] in
+                        self?.updateStatus(reading)
+                    }
+                }
+                let uiVisible = visibleSurfaceFlag.withLock { $0 }
+                let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                // 稳态常驻放入能效核并放宽 Timer Coalescing 容差，低电量且无窗口时降频至 2 秒减少 CPU 唤醒。
+                let cadence = Monitor.statusPollingCadence(
+                    first: first, uiVisible: uiVisible, lowPowerMode: lowPower)
                 first = false
                 do {
-                    try await Task.sleep(for: .seconds(1), tolerance: waitTolerance)
+                    try await Task.sleep(for: cadence.interval, tolerance: cadence.tolerance)
                 } catch is CancellationError {
                     return
                 } catch {
-                    self?.notice = error.localizedDescription
+                    await MainActor.run { [weak self] in
+                        self?.notice = error.localizedDescription
+                    }
                     return
                 }
             }
@@ -220,7 +295,7 @@ final class Monitor: NSObject {
     }
 
     private func updatePolling() {
-        guard !visible.isEmpty, !sleeping else {
+        guard !visible.isEmpty, !isPowerPaused else {
             let wasActive = polling != nil
             polling?.cancel()
             polling = nil
@@ -234,25 +309,33 @@ final class Monitor: NSObject {
             history = []
             energyHistory = []
         }
-        polling = Task {
+        polling = Task.detached(priority: .utility) { [weak self, sampler] in
             var first = true
-            while !Task.isCancelled {
+            while !Task.isCancelled, self != nil {
                 let next = await sampler.sample(reset: first)
                 guard !Task.isCancelled else { return }
-                if first && preserveExistingRows && next.processError == nil {
-                    // 长时间遮挡后恢复首帧仅重建 CPU 基线，保留旧列表避免空白闪屏和排序跳动。
-                    applyWarmup(next)
-                } else {
-                    apply(next)
+                let isFirstFrame = first
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if isFirstFrame && preserveExistingRows && next.processError == nil {
+                        // 长时间遮挡或熄屏恢复首帧仅重建 CPU 基线，保留旧列表避免空白闪屏和排序跳动。
+                        self.applyWarmup(next)
+                    } else {
+                        self.apply(next)
+                    }
                 }
                 do {
-                    try await Task.sleep(for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 20 : 200))
+                    try await Task.sleep(
+                        for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 20 : 400))
                 } catch is CancellationError {
                     return
                 } catch {
-                    notice = error.localizedDescription
-                    polling = nil
-                    onPollingStateChange?(false)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.notice = error.localizedDescription
+                        self.polling = nil
+                        self.onPollingStateChange?(false)
+                    }
                     return
                 }
                 first = false

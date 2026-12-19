@@ -24,6 +24,8 @@ actor SystemSampler {
     private var processMeta: [ProcessID: ProcessMetaCache] = [:]
     private var energyWindow = EnergyWindowTracker()
     private var lastBackgroundEnergyTick: Date?
+    private var runtimeEstimator = BatteryRuntimeEstimator()
+    private var lastBatteryPoll: Date?
     private var disk: Capacity?
     private var lastDiskRead: Date?
 
@@ -38,13 +40,17 @@ actor SystemSampler {
         }
     }
 
-    func status(reset: Bool) -> StatusReading {
+    func handleSystemSleep() {
+        statusTicks = nil
+        traffic = nil
+        energyWindow.reset()
+        lastBackgroundEnergyTick = nil
+        lastBatteryPoll = nil
+        runtimeEstimator.handleSleepInterruption()
+    }
+
+    func status(reset: Bool, now: Date = Date()) -> StatusReading {
         var result = StatusReading()
-        let now = Date()
-        if reset {
-            energyWindow.reset()
-            lastBackgroundEnergyTick = nil
-        }
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         let ticks = cpuTicks(host)
@@ -58,10 +64,18 @@ actor SystemSampler {
             traffic = nil
             result.networkError = error.localizedDescription
         }
-        // 菜单栏常驻期间每 30 秒轻量记录一次进程累计能耗基线，关闭窗口后 1h 窗口依然持续生效。
-        if lastBackgroundEnergyTick.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
+        // 菜单栏常驻期间按 60s（低电量模式 120s）低频打点 1h 累计能耗，显著降低后台进程遍历开销。
+        let checkpointInterval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 120 : 60
+        if lastBackgroundEnergyTick.map({ now.timeIntervalSince($0) >= checkpointInterval }) ?? true {
             recordLightweightEnergyCheckpoint(now: now)
             lastBackgroundEnergyTick = now
+        }
+        // 零新增定时器：按续航估算器自适应间隔（15s→30s→60s）搭车读取单节点电池遥测，后台预热渐进模型。
+        let batteryInterval = runtimeEstimator.recommendedSamplingInterval
+        if lastBatteryPoll.map({ now.timeIntervalSince($0) >= batteryInterval }) ?? true {
+            let battery = energyReader.readBatteryOnly()
+            _ = runtimeEstimator.update(battery: battery, now: now)
+            lastBatteryPoll = now
         }
         return result
     }
@@ -86,7 +100,7 @@ actor SystemSampler {
         _ = energyWindow.record(samples: samples, now: now)
     }
 
-    func sample(reset: Bool) -> Snapshot {
+    func sample(reset: Bool, now: Date = Date()) -> Snapshot {
         if reset {
             previousTicks = nil
             previousTime = nil
@@ -95,7 +109,6 @@ actor SystemSampler {
         }
 
         var result = Snapshot()
-        let now = Date()
         result.timestamp = now
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
@@ -105,7 +118,16 @@ actor SystemSampler {
         previousTicks = ticks
         result.memory = memoryUsage(host)
         if result.memory == nil { result.warnings.append("内存读取失败") }
-        result.energy = energyReader.read()
+        let rawEnergy = energyReader.read()
+        if let battery = rawEnergy.battery {
+            let estimate = runtimeEstimator.update(battery: battery, now: now)
+            lastBatteryPoll = now
+            result.energy = rawEnergy.withBattery(battery.withEstimatedRuntime(estimate))
+        } else {
+            runtimeEstimator.reset()
+            lastBatteryPoll = now
+            result.energy = rawEnergy
+        }
 
         if reset || lastDiskRead.map({ now.timeIntervalSince($0) >= 30 }) != false {
             do {
