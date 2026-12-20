@@ -192,6 +192,39 @@ enum StorageDeleteGuard {
         return standardized
     }
 
+    struct ValidationContext: Sendable {
+        let homePath: String
+        fileprivate let protectedContainersLower: Set<String>
+        fileprivate let cachesRootsLower: [String]
+        fileprivate let activeAppsLower: Set<String>?
+
+        init(homePath: String = NSHomeDirectory(), runningAppPaths: Set<String>? = nil) {
+            self.homePath = homePath
+            let homeVariants = StorageDeleteGuard.canonicalVariants(of: homePath)
+            self.protectedContainersLower = Set(
+                homeVariants
+                    .flatMap { StorageDeleteGuard.protectedHomeContainerPaths(homePath: $0) }
+                    .map { $0.lowercased() }
+            )
+            self.cachesRootsLower = homeVariants.map { ($0 + "/Library/Caches").lowercased() }
+            self.activeAppsLower = runningAppPaths.map { paths in
+                Set(paths.flatMap(StorageDeleteGuard.canonicalVariants(of:)).map { $0.lowercased() })
+            }
+        }
+    }
+
+    // 纯内存从已采样的进程列表提取运行中 .app 包路径，供 SwiftUI 渲染热路径复用，避免逐行触发 sysctl。
+    static func runningAppBundlePaths(from rows: [ProcessRow]) -> Set<String> {
+        var result = Set<String>()
+        for row in rows {
+            guard let exe = row.executablePath, !exe.isEmpty else { continue }
+            for bundle in enclosingAppBundlePaths(for: exe) {
+                result.insert(bundle)
+            }
+        }
+        return result
+    }
+
     // 纯 Darwin 线程安全读取所有运行中 .app 的顶层包路径，避免后台线程触碰 NSWorkspace/CGS 引发竞态崩溃。
     static func runningAppBundlePaths() -> Set<String> {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
@@ -214,9 +247,8 @@ enum StorageDeleteGuard {
             let len = proc_pidpath(proc.p_pid, &pathBuf, UInt32(pathBuf.count))
             guard len > 0 else { continue }
             let exe = String(decoding: pathBuf.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            let appPath = InspectorFormat.revealPath(from: exe)
-            if appPath.hasSuffix(".app") {
-                result.insert(normalize(appPath))
+            for bundle in enclosingAppBundlePaths(for: exe) {
+                result.insert(bundle)
             }
         }
         return result
@@ -227,14 +259,21 @@ enum StorageDeleteGuard {
         homePath: String = NSHomeDirectory(),
         runningAppPaths: Set<String>? = nil
     ) -> DeletionEligibility {
+        validateDeletion(
+            path: rawPath,
+            context: ValidationContext(homePath: homePath, runningAppPaths: runningAppPaths)
+        )
+    }
+
+    static func validateDeletion(
+        path rawPath: String,
+        context: ValidationContext
+    ) -> DeletionEligibility {
         let variants = canonicalVariants(of: rawPath)
         guard !variants.isEmpty else {
             return .blocked("路径为空，无法删除")
         }
 
-        let homeVariants = canonicalVariants(of: homePath)
-        let protectedContainersLower = Set(
-            homeVariants.flatMap { protectedHomeContainerPaths(homePath: $0) }.map { $0.lowercased() })
         let lowerVariants = variants.map { $0.lowercased() }
 
         for candidate in lowerVariants {
@@ -245,15 +284,14 @@ enum StorageDeleteGuard {
             where candidate == prefix || candidate.hasPrefix(prefix + "/") {
                 return .blocked("macOS 系统保护路径，不可删除")
             }
-            if protectedContainersLower.contains(candidate) {
+            if context.protectedContainersLower.contains(candidate) {
                 return .blocked("核心容器目录本身不可删除，仅可清理其中的具体子项")
             }
         }
 
         // 检查是否为受保护的苹果核心缓存目录（兼容 APFS 大小写不敏感路径）。
-        let cachesRootsLower = homeVariants.map { ($0 + "/Library/Caches").lowercased() }
         for candidate in lowerVariants {
-            for root in cachesRootsLower where candidate.hasPrefix(root + "/") {
+            for root in context.cachesRootsLower where candidate.hasPrefix(root + "/") {
                 let relative = String(candidate.dropFirst(root.count + 1))
                 let topName = relative.split(separator: "/").first.map(String.init) ?? ""
                 if protectedCacheNamesLower.contains(topName) {
@@ -263,18 +301,19 @@ enum StorageDeleteGuard {
         }
 
         // 若目标为正在运行的 .app 应用包、其内部子路径，或包含运行中应用的目录，阻止删除避免异常。
-        let enclosingBundles = variants.flatMap(enclosingAppBundlePaths(for:))
         let activeAppsLower: Set<String>
-        if let runningAppPaths {
-            activeAppsLower = Set(
-                runningAppPaths.flatMap(canonicalVariants(of:)).map { $0.lowercased() })
-        } else if enclosingBundles.contains(where: {
-            FileManager.default.fileExists(atPath: $0 + "/Contents/Info.plist")
-        }) {
-            activeAppsLower = Set(
-                runningAppBundlePaths().flatMap(canonicalVariants(of:)).map { $0.lowercased() })
+        if let precomputed = context.activeAppsLower {
+            activeAppsLower = precomputed
         } else {
-            activeAppsLower = []
+            let enclosingBundles = variants.flatMap(enclosingAppBundlePaths(for:))
+            if enclosingBundles.contains(where: {
+                FileManager.default.fileExists(atPath: $0 + "/Contents/Info.plist")
+            }) {
+                activeAppsLower = Set(
+                    runningAppBundlePaths().flatMap(canonicalVariants(of:)).map { $0.lowercased() })
+            } else {
+                activeAppsLower = []
+            }
         }
 
         if !activeAppsLower.isEmpty {
@@ -540,14 +579,20 @@ enum StorageCleanupEngine {
 
     static func scanAll(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        hasFullDiskAccess: Bool = true
+        hasFullDiskAccess: Bool = true,
+        runningAppPaths: Set<String>? = nil
     ) throws -> [CleanupCategory] {
+        let resolvedApps = runningAppPaths ?? StorageDeleteGuard.runningAppBundlePaths()
+        let context = StorageDeleteGuard.ValidationContext(
+            homePath: home.path, runningAppPaths: resolvedApps)
         var counter = 0
-        let trash = try scanTrash(home: home, hasFullDiskAccess: hasFullDiskAccess, counter: &counter)
-        let caches = try scanUserCaches(home: home, hasFullDiskAccess: hasFullDiskAccess, counter: &counter)
-        let logs = try scanLogs(home: home, counter: &counter)
+        let trash = try scanTrash(
+            home: home, hasFullDiskAccess: hasFullDiskAccess, context: context, counter: &counter)
+        let caches = try scanUserCaches(
+            home: home, hasFullDiskAccess: hasFullDiskAccess, context: context, counter: &counter)
+        let logs = try scanLogs(home: home, context: context, counter: &counter)
         let installers = try scanDownloadInstallers(
-            home: home, hasFullDiskAccess: hasFullDiskAccess, counter: &counter)
+            home: home, hasFullDiskAccess: hasFullDiskAccess, context: context, counter: &counter)
         let xcode = try scanNamedTargets(
             id: "xcode",
             name: "Xcode 与模拟器缓存",
@@ -558,6 +603,7 @@ enum StorageCleanupEngine {
             home: home,
             targets: xcodeTargets,
             expandChildrenForSelectedTargets: ["DerivedData", "iOS DeviceSupport", "Archives"],
+            context: context,
             counter: &counter
         )
         let pkgCaches = try scanNamedTargets(
@@ -570,6 +616,7 @@ enum StorageCleanupEngine {
             home: home,
             targets: packageManagerTargets,
             expandChildrenForSelectedTargets: [],
+            context: context,
             counter: &counter
         )
 
@@ -583,6 +630,7 @@ enum StorageCleanupEngine {
     private static func scanTrash(
         home: URL,
         hasFullDiskAccess: Bool,
+        context: StorageDeleteGuard.ValidationContext,
         counter: inout Int
     ) throws -> CleanupCategory {
         guard hasFullDiskAccess else {
@@ -593,7 +641,7 @@ enum StorageCleanupEngine {
         let trashURL = home.appendingPathComponent(".Trash")
         let scanned = try scanDirectChildren(
             in: trashURL,
-            homePath: home.path,
+            context: context,
             safety: .safe,
             isTrashContent: true,
             note: "废纸篓内待清空文件",
@@ -616,6 +664,7 @@ enum StorageCleanupEngine {
     private static func scanUserCaches(
         home: URL,
         hasFullDiskAccess: Bool,
+        context: StorageDeleteGuard.ValidationContext,
         counter: inout Int
     ) throws -> CleanupCategory {
         guard hasFullDiskAccess else {
@@ -628,7 +677,7 @@ enum StorageCleanupEngine {
         let delegatedNamesLower: Set<String> = ["homebrew", "pip", "pnpm", "yarn"]
         let scanned = try scanDirectChildren(
             in: cachesURL,
-            homePath: home.path,
+            context: context,
             safety: .safe,
             isTrashContent: false,
             note: "应用临时缓存，清理后自动重建",
@@ -652,7 +701,11 @@ enum StorageCleanupEngine {
         )
     }
 
-    private static func scanLogs(home: URL, counter: inout Int) throws -> CleanupCategory {
+    private static func scanLogs(
+        home: URL,
+        context: StorageDeleteGuard.ValidationContext,
+        counter: inout Int
+    ) throws -> CleanupCategory {
         let roots = [
             (home.appendingPathComponent("Library/Logs"), "应用历史运行日志"),
             (home.appendingPathComponent("Library/Application Support/CrashReporter"), "历史崩溃诊断报告"),
@@ -664,7 +717,7 @@ enum StorageCleanupEngine {
             guard FileManager.default.fileExists(atPath: root.path) else { continue }
             let scanned = try scanDirectChildren(
                 in: root,
-                homePath: home.path,
+                context: context,
                 safety: .safe,
                 isTrashContent: false,
                 note: note,
@@ -698,6 +751,7 @@ enum StorageCleanupEngine {
     private static func scanDownloadInstallers(
         home: URL,
         hasFullDiskAccess: Bool,
+        context: StorageDeleteGuard.ValidationContext,
         counter: inout Int
     ) throws -> CleanupCategory {
         guard hasFullDiskAccess else {
@@ -709,7 +763,7 @@ enum StorageCleanupEngine {
         let downloadsURL = home.appendingPathComponent("Downloads")
         let scanned = try scanDirectChildren(
             in: downloadsURL,
-            homePath: home.path,
+            context: context,
             safety: .safe,
             isTrashContent: false,
             note: "软件安装包文件，安装完成后通常无需保留",
@@ -741,6 +795,7 @@ enum StorageCleanupEngine {
         home: URL,
         targets: [NamedCacheTarget],
         expandChildrenForSelectedTargets: Set<String>,
+        context: StorageDeleteGuard.ValidationContext,
         counter: inout Int
     ) throws -> CleanupCategory {
         let fm = FileManager.default
@@ -756,7 +811,7 @@ enum StorageCleanupEngine {
             if isDir.boolValue && expandChildrenForSelectedTargets.contains(url.lastPathComponent) {
                 let scanned = try scanDirectChildren(
                     in: url,
-                    homePath: home.path,
+                    context: context,
                     safety: target.safety,
                     isTrashContent: false,
                     note: target.note,
@@ -767,12 +822,12 @@ enum StorageCleanupEngine {
                 continue
             }
 
-            guard StorageDeleteGuard.validateDeletion(path: url.path, homePath: home.path).isAllowed else {
+            guard StorageDeleteGuard.validateDeletion(path: url.path, context: context).isAllowed else {
                 // 若命中容器保护，降级扫描其直接子项。
                 if isDir.boolValue {
                     let scanned = try scanDirectChildren(
                         in: url,
-                        homePath: home.path,
+                        context: context,
                         safety: target.safety,
                         isTrashContent: false,
                         note: target.note,
@@ -822,7 +877,7 @@ enum StorageCleanupEngine {
 
     private static func scanDirectChildren(
         in directory: URL,
-        homePath: String,
+        context: StorageDeleteGuard.ValidationContext,
         safety: CleanupSafetyLevel,
         isTrashContent: Bool,
         note: String,
@@ -852,7 +907,7 @@ enum StorageCleanupEngine {
             guard filter(child) else { continue }
             guard let values = try? child.resourceValues(forKeys: StorageScanEngine.resourceKeys) else { continue }
             if values.isSymbolicLink == true { continue }
-            guard StorageDeleteGuard.validateDeletion(path: child.path, homePath: homePath).isAllowed else {
+            guard StorageDeleteGuard.validateDeletion(path: child.path, context: context).isAllowed else {
                 continue
             }
             let isDir = values.isDirectory == true
@@ -957,12 +1012,13 @@ struct StorageCleanupExecutor: Sendable {
         var freedBytes: UInt64 = 0
         var skipped: [SkippedCleanupItem] = []
         let runningApps = runningAppsProvider()
+        let context = StorageDeleteGuard.ValidationContext(
+            homePath: homePath, runningAppPaths: runningApps)
         let total = items.count
 
         for (index, item) in items.enumerated() {
             onProgress?(index, total, item.name)
-            let eligibility = StorageDeleteGuard.validateDeletion(
-                path: item.path, homePath: homePath, runningAppPaths: runningApps)
+            let eligibility = StorageDeleteGuard.validateDeletion(path: item.path, context: context)
             guard eligibility.isAllowed else {
                 skipped.append(
                     SkippedCleanupItem(

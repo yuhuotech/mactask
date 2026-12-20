@@ -770,6 +770,7 @@ struct Dashboard: View {
                 cleaner: storageCleaner,
                 selectedEntry: $selectedStorageEntry,
                 query: monitor.query,
+                runningAppPaths: StorageDeleteGuard.runningAppBundlePaths(from: snapshot.rows),
                 onRequestDeleteEntry: { entry in
                     pendingStorageDelete = entry
                 },
@@ -851,6 +852,7 @@ struct Dashboard: View {
                     StorageDetailDrawer(
                         detail: detail,
                         shareFraction: share,
+                        runningAppPaths: StorageDeleteGuard.runningAppBundlePaths(from: snapshot.rows),
                         onDrillDown: entry.canDrillDown
                             ? {
                                 selectedStorageEntry = nil

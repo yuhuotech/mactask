@@ -609,4 +609,59 @@ struct StorageCleanupTests {
         #expect(matcher.matches(cacheLeaf.path))
         #expect(!matcher.matches(secondCache.path))
     }
+
+    @Test func deleteGuardValidationContextAndProcessRowExtraction() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("mactask-ctx-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let fakeApp = tempRoot.appendingPathComponent("Dummy.app")
+        try fm.createDirectory(
+            at: fakeApp.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data().write(to: fakeApp.appendingPathComponent("Contents/Info.plist"))
+
+        let rows = [
+            ProcessRow(
+                id: ProcessID(pid: 101, start: 1), name: "Safari", cpu: 1, memory: 1024,
+                executablePath: "/Applications/Safari.app/Contents/MacOS/Safari"),
+            ProcessRow(
+                id: ProcessID(pid: 102, start: 2), name: "Helper", cpu: 0, memory: 512,
+                executablePath:
+                    "/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/Inner"),
+            ProcessRow(
+                id: ProcessID(pid: 103, start: 3), name: "zsh", cpu: 0, memory: 256,
+                executablePath: "/bin/zsh"),
+            ProcessRow(
+                id: ProcessID(pid: 104, start: 4), name: "unknown", cpu: nil, memory: nil,
+                executablePath: nil),
+        ]
+
+        let extracted = StorageDeleteGuard.runningAppBundlePaths(from: rows)
+        #expect(extracted.contains("/Applications/Safari.app"))
+        #expect(extracted.contains("/Applications/Outer.app"))
+        #expect(extracted.contains("/Applications/Outer.app/Contents/Helpers/Inner.app"))
+        #expect(!extracted.contains("/bin/zsh"))
+        #expect(extracted.count == 3)
+
+        let fakeHome = tempRoot.appendingPathComponent("Home")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        let context = StorageDeleteGuard.ValidationContext(
+            homePath: fakeHome.path, runningAppPaths: extracted)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/Applications/Safari.app", context: context).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: "/Applications/Safari.app/Contents/Resources", context: context
+            ).isAllowed)
+        #expect(StorageDeleteGuard.validateDeletion(path: fakeApp.path, context: context).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: fakeHome.path + "/Library/Caches/CloudKit/item", context: context
+            ).isAllowed)
+        #expect(
+            StorageDeleteGuard.validateDeletion(
+                path: fakeHome.path + "/Downloads/archive.dmg", context: context
+            ).isAllowed)
+    }
 }

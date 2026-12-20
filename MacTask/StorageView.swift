@@ -6,6 +6,7 @@ struct StorageView: View {
     @Bindable var cleaner: StorageCleaner
     @Binding var selectedEntry: StorageEntry?
     let query: String
+    let runningAppPaths: Set<String>
     let onRequestDeleteEntry: (StorageEntry) -> Void
     let onCleanupFinished: (StorageDeleteOutcome) -> Void
 
@@ -336,13 +337,18 @@ struct StorageView: View {
                     symbol: query.isEmpty ? "folder" : "magnifyingglass"
                 )
             } else {
+                let deleteContext = StorageDeleteGuard.ValidationContext(
+                    runningAppPaths: runningAppPaths)
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(items) { entry in
                             let canDelete =
                                 !isRoot
-                                && entry.path.map { StorageDeleteGuard.validateDeletion(path: $0).isAllowed }
-                                    == true
+                                && entry.path.map {
+                                    StorageDeleteGuard.validateDeletion(
+                                        path: $0, context: deleteContext
+                                    ).isAllowed
+                                } == true
                             StorageEntryRow(
                                 entry: entry,
                                 isTopCategory: isRoot,
@@ -377,11 +383,17 @@ struct StorageView: View {
                     symbol: query.isEmpty ? "checkmark.circle" : "magnifyingglass"
                 )
             } else {
+                let deleteContext = StorageDeleteGuard.ValidationContext(
+                    runningAppPaths: runningAppPaths)
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(items) { entry in
                             let canDelete =
-                                entry.path.map { StorageDeleteGuard.validateDeletion(path: $0).isAllowed } == true
+                                entry.path.map {
+                                    StorageDeleteGuard.validateDeletion(
+                                        path: $0, context: deleteContext
+                                    ).isAllowed
+                                } == true
                             LargeFileRow(
                                 entry: entry,
                                 selected: selectedEntry?.id == entry.id,
