@@ -345,7 +345,7 @@ struct ProcessDetailDrawer: View {
 struct StorageDetailDrawer: View {
     let detail: StorageDetail
     let shareFraction: Double?
-    var runningAppPaths: Set<String>? = nil
+    var deleteContext: StorageDeleteGuard.ValidationContext? = nil
     let onDrillDown: (() -> Void)?
     let onAuthorize: (() -> Void)?
     var onDelete: (() -> Void)? = nil
@@ -412,8 +412,12 @@ struct StorageDetailDrawer: View {
                             }
                         }
                         if let onDelete {
-                            let eligibility = StorageDeleteGuard.validateDeletion(
-                                path: path, runningAppPaths: runningAppPaths)
+                            let eligibility =
+                                if let deleteContext {
+                                    StorageDeleteGuard.validateDeletion(path: path, context: deleteContext)
+                                } else {
+                                    StorageDeleteGuard.validateDeletion(path: path)
+                                }
                             let dangerTint = Theme.metricAccent(.cpu, level: .critical, scheme: scheme)
                             actionPill(
                                 "删除…",

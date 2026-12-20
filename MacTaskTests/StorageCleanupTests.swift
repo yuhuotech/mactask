@@ -635,33 +635,57 @@ struct StorageCleanupTests {
             ProcessRow(
                 id: ProcessID(pid: 104, start: 4), name: "unknown", cpu: nil, memory: nil,
                 executablePath: nil),
+            ProcessRow(
+                id: ProcessID(pid: 105, start: 5), name: "appstore", cpu: 0, memory: 128,
+                executablePath: "/Applications/My.appstore/bin/tool"),
+            ProcessRow(
+                id: ProcessID(pid: 106, start: 6), name: "upper", cpu: 0, memory: 128,
+                executablePath: "/Applications/Upper.APP/Contents/MacOS/Upper"),
         ]
 
         let extracted = StorageDeleteGuard.runningAppBundlePaths(from: rows)
         #expect(extracted.contains("/Applications/Safari.app"))
         #expect(extracted.contains("/Applications/Outer.app"))
         #expect(extracted.contains("/Applications/Outer.app/Contents/Helpers/Inner.app"))
+        #expect(extracted.contains("/Applications/Upper.APP"))
         #expect(!extracted.contains("/bin/zsh"))
-        #expect(extracted.count == 3)
+        #expect(!extracted.contains("/Applications/My.appstore"))
+        #expect(extracted.count == 4)
+
+        // 验证 normalize 快速路径与边界路径完全等价。
+        #expect(StorageDeleteGuard.normalize("/") == "/")
+        #expect(StorageDeleteGuard.normalize("/Applications/Safari.app") == "/Applications/Safari.app")
+        #expect(StorageDeleteGuard.normalize("/Applications/Safari.app/") == "/Applications/Safari.app")
+        #expect(StorageDeleteGuard.normalize("/Applications//Safari.app") == "/Applications/Safari.app")
+        #expect(StorageDeleteGuard.normalize("/a/b/../c/./d") == "/a/c/d")
+        #expect(StorageDeleteGuard.normalize("  /tmp/中文路径  ") == "/tmp/中文路径")
+        #expect(StorageDeleteGuard.normalize("/Users/demo/.Trash/a.bin") == "/Users/demo/.Trash/a.bin")
 
         let fakeHome = tempRoot.appendingPathComponent("Home")
         try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
 
-        let context = StorageDeleteGuard.ValidationContext(
-            homePath: fakeHome.path, runningAppPaths: extracted)
-        #expect(!StorageDeleteGuard.validateDeletion(path: "/Applications/Safari.app", context: context).isAllowed)
-        #expect(
-            !StorageDeleteGuard.validateDeletion(
-                path: "/Applications/Safari.app/Contents/Resources", context: context
-            ).isAllowed)
-        #expect(StorageDeleteGuard.validateDeletion(path: fakeApp.path, context: context).isAllowed)
-        #expect(
-            !StorageDeleteGuard.validateDeletion(
-                path: fakeHome.path + "/Library/Caches/CloudKit/item", context: context
-            ).isAllowed)
-        #expect(
-            StorageDeleteGuard.validateDeletion(
-                path: fakeHome.path + "/Downloads/archive.dmg", context: context
-            ).isAllowed)
+        for resolveSymlinks in [true, false] {
+            let context = StorageDeleteGuard.ValidationContext(
+                homePath: fakeHome.path,
+                runningAppPaths: extracted,
+                resolveRunningAppSymlinks: resolveSymlinks
+            )
+            #expect(
+                !StorageDeleteGuard.validateDeletion(path: "/Applications/Safari.app", context: context)
+                    .isAllowed)
+            #expect(
+                !StorageDeleteGuard.validateDeletion(
+                    path: "/Applications/Safari.app/Contents/Resources", context: context
+                ).isAllowed)
+            #expect(StorageDeleteGuard.validateDeletion(path: fakeApp.path, context: context).isAllowed)
+            #expect(
+                !StorageDeleteGuard.validateDeletion(
+                    path: fakeHome.path + "/Library/Caches/CloudKit/item", context: context
+                ).isAllowed)
+            #expect(
+                StorageDeleteGuard.validateDeletion(
+                    path: fakeHome.path + "/Downloads/archive.dmg", context: context
+                ).isAllowed)
+        }
     }
 }

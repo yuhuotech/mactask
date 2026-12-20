@@ -129,9 +129,54 @@ enum StorageDeleteGuard {
         return [normalized, resolved]
     }
 
+    private static func isAlreadyNormalized(_ path: String) -> Bool {
+        guard path.utf8.first == UInt8(ascii: "/") else { return false }
+        if path.utf8.count == 1 { return true }
+        guard let lastChar = path.last, !lastChar.isWhitespace, lastChar != "/" else { return false }
+        var previousSlash = false
+        for byte in path.utf8 {
+            if previousSlash {
+                if byte == UInt8(ascii: "/") || byte == UInt8(ascii: ".") {
+                    return false
+                }
+                previousSlash = false
+            } else if byte == UInt8(ascii: "/") {
+                previousSlash = true
+            }
+        }
+        return true
+    }
+
+    private static func containsAppBundleSegment(_ path: String) -> Bool {
+        let utf8 = path.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            if utf8[idx] == UInt8(ascii: ".") {
+                let i1 = utf8.index(after: idx)
+                guard i1 < end else { return false }
+                let i2 = utf8.index(after: i1)
+                guard i2 < end else { return false }
+                let i3 = utf8.index(after: i2)
+                guard i3 < end else { return false }
+                if (utf8[i1] | 0x20) == UInt8(ascii: "a"),
+                    (utf8[i2] | 0x20) == UInt8(ascii: "p"),
+                    (utf8[i3] | 0x20) == UInt8(ascii: "p")
+                {
+                    let i4 = utf8.index(after: i3)
+                    if i4 == end || utf8[i4] == UInt8(ascii: "/") {
+                        return true
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
+    }
+
     static func enclosingAppBundlePaths(for path: String) -> [String] {
         let normalized = normalize(path)
-        guard !normalized.isEmpty else { return [] }
+        guard !normalized.isEmpty, containsAppBundleSegment(normalized) else { return [] }
         var bundles: [String] = []
         var current = ""
         for component in normalized.split(separator: "/") {
@@ -183,6 +228,9 @@ enum StorageDeleteGuard {
     }
 
     static func normalize(_ rawPath: String) -> String {
+        if isAlreadyNormalized(rawPath) {
+            return rawPath
+        }
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
@@ -197,8 +245,13 @@ enum StorageDeleteGuard {
         fileprivate let protectedContainersLower: Set<String>
         fileprivate let cachesRootsLower: [String]
         fileprivate let activeAppsLower: Set<String>?
+        fileprivate let activeAppPrefixesLower: [String]
 
-        init(homePath: String = NSHomeDirectory(), runningAppPaths: Set<String>? = nil) {
+        init(
+            homePath: String = NSHomeDirectory(),
+            runningAppPaths: Set<String>? = nil,
+            resolveRunningAppSymlinks: Bool = true
+        ) {
             self.homePath = homePath
             let homeVariants = StorageDeleteGuard.canonicalVariants(of: homePath)
             self.protectedContainersLower = Set(
@@ -207,8 +260,27 @@ enum StorageDeleteGuard {
                     .map { $0.lowercased() }
             )
             self.cachesRootsLower = homeVariants.map { ($0 + "/Library/Caches").lowercased() }
-            self.activeAppsLower = runningAppPaths.map { paths in
-                Set(paths.flatMap(StorageDeleteGuard.canonicalVariants(of:)).map { $0.lowercased() })
+            if let runningAppPaths {
+                var set = Set<String>(minimumCapacity: runningAppPaths.count)
+                if resolveRunningAppSymlinks {
+                    for path in runningAppPaths {
+                        for variant in StorageDeleteGuard.canonicalVariants(of: path) {
+                            set.insert(variant.lowercased())
+                        }
+                    }
+                } else {
+                    for path in runningAppPaths {
+                        let normalized = StorageDeleteGuard.normalize(path)
+                        if !normalized.isEmpty {
+                            set.insert(normalized.lowercased())
+                        }
+                    }
+                }
+                self.activeAppsLower = set
+                self.activeAppPrefixesLower = set.map { $0 + "/" }
+            } else {
+                self.activeAppsLower = nil
+                self.activeAppPrefixesLower = []
             }
         }
     }
@@ -307,10 +379,19 @@ enum StorageDeleteGuard {
         }
 
         if !activeAppsLower.isEmpty {
+            let activePrefixes =
+                context.activeAppsLower != nil
+                ? context.activeAppPrefixesLower
+                : activeAppsLower.map { $0 + "/" }
             for candidate in lowerVariants {
-                if activeAppsLower.contains(where: { app in
-                    candidate == app || candidate.hasPrefix(app + "/") || app.hasPrefix(candidate + "/")
-                }) {
+                if activeAppsLower.contains(candidate) {
+                    return .blocked("应用正在运行中，请先退出后再删除")
+                }
+                if activePrefixes.contains(where: { candidate.hasPrefix($0) }) {
+                    return .blocked("应用正在运行中，请先退出后再删除")
+                }
+                let candidatePrefix = candidate + "/"
+                if activeAppsLower.contains(where: { $0.hasPrefix(candidatePrefix) }) {
                     return .blocked("应用正在运行中，请先退出后再删除")
                 }
             }

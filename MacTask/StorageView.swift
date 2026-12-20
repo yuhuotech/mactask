@@ -6,7 +6,7 @@ struct StorageView: View {
     @Bindable var cleaner: StorageCleaner
     @Binding var selectedEntry: StorageEntry?
     let query: String
-    let runningAppPaths: Set<String>
+    let deleteContext: StorageDeleteGuard.ValidationContext?
     let onRequestDeleteEntry: (StorageEntry) -> Void
     let onCleanupFinished: (StorageDeleteOutcome) -> Void
 
@@ -337,16 +337,19 @@ struct StorageView: View {
                     symbol: query.isEmpty ? "folder" : "magnifyingglass"
                 )
             } else {
-                let deleteContext = StorageDeleteGuard.ValidationContext(
-                    runningAppPaths: runningAppPaths)
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(items) { entry in
                             let canDelete =
                                 !isRoot
-                                && entry.path.map {
-                                    StorageDeleteGuard.validateDeletion(
-                                        path: $0, context: deleteContext
+                                && entry.path.map { path in
+                                    if let deleteContext {
+                                        return StorageDeleteGuard.validateDeletion(
+                                            path: path, context: deleteContext
+                                        ).isAllowed
+                                    }
+                                    return StorageDeleteGuard.validateDeletion(
+                                        path: path, runningAppPaths: []
                                     ).isAllowed
                                 } == true
                             StorageEntryRow(
@@ -383,15 +386,18 @@ struct StorageView: View {
                     symbol: query.isEmpty ? "checkmark.circle" : "magnifyingglass"
                 )
             } else {
-                let deleteContext = StorageDeleteGuard.ValidationContext(
-                    runningAppPaths: runningAppPaths)
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(items) { entry in
                             let canDelete =
-                                entry.path.map {
-                                    StorageDeleteGuard.validateDeletion(
-                                        path: $0, context: deleteContext
+                                entry.path.map { path in
+                                    if let deleteContext {
+                                        return StorageDeleteGuard.validateDeletion(
+                                            path: path, context: deleteContext
+                                        ).isAllowed
+                                    }
+                                    return StorageDeleteGuard.validateDeletion(
+                                        path: path, runningAppPaths: []
                                     ).isAllowed
                                 } == true
                             LargeFileRow(

@@ -139,7 +139,8 @@ struct CPUWatchdogRule: Identifiable, Codable, Equatable, Sendable {
     static func normalizePath(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let expanded = (trimmed as NSString).expandingTildeInPath
+        let expanded =
+            trimmed.hasPrefix("~") ? (trimmed as NSString).expandingTildeInPath : trimmed
         let normalized = StorageDeleteGuard.normalize(expanded)
         return normalized.isEmpty ? nil : normalized
     }
@@ -520,35 +521,56 @@ struct CPUWatchdogEngine: Sendable {
         states[ruleID] ?? WatchdogRuleRuntime()
     }
 
-    func matches(rule: CPUWatchdogRule, sample: WatchdogProcessSample) -> Bool {
-        guard sample.id.pid > 1, sample.id.pid != currentPID else { return false }
-        switch rule.targetKind {
-        case .application:
-            if let ruleApp = rule.normalizedAppBundlePath, let sampleApp = sample.appBundlePath,
-                StorageDeleteGuard.normalize(sampleApp) == ruleApp
-            {
-                return true
-            }
-            if let ruleBid = rule.bundleIdentifier, !ruleBid.isEmpty,
-                let sampleBid = sample.bundleIdentifier, sampleBid == ruleBid
-            {
-                return true
-            }
-            if let ruleExe = rule.normalizedExecutablePath,
-                let sampleExe = sample.executablePath,
-                StorageDeleteGuard.normalize(sampleExe) == ruleExe
-            {
-                return true
-            }
-            return false
-        case .executable:
-            if let ruleExe = rule.normalizedExecutablePath,
-                let sampleExe = sample.executablePath
-            {
-                return StorageDeleteGuard.normalize(sampleExe) == ruleExe
-            }
-            return !rule.processNameHint.isEmpty && sample.name == rule.processNameHint
+    private struct CompiledRuleMatcher {
+        let targetKind: WatchdogTargetKind
+        let appBundlePath: String?
+        let bundleIdentifier: String?
+        let executablePath: String?
+        let processNameHint: String
+
+        init(rule: CPUWatchdogRule) {
+            self.targetKind = rule.targetKind
+            self.appBundlePath = rule.normalizedAppBundlePath
+            let bid = rule.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.bundleIdentifier = (bid?.isEmpty == false) ? bid : nil
+            self.executablePath = rule.normalizedExecutablePath
+            self.processNameHint = rule.processNameHint
         }
+
+        func matches(sample: WatchdogProcessSample, currentPID: Int32) -> Bool {
+            guard sample.id.pid > 1, sample.id.pid != currentPID else { return false }
+            switch targetKind {
+            case .application:
+                if let ruleApp = appBundlePath, let sampleApp = sample.appBundlePath,
+                    StorageDeleteGuard.normalize(sampleApp) == ruleApp
+                {
+                    return true
+                }
+                if let ruleBid = bundleIdentifier,
+                    let sampleBid = sample.bundleIdentifier, sampleBid == ruleBid
+                {
+                    return true
+                }
+                if let ruleExe = executablePath,
+                    let sampleExe = sample.executablePath,
+                    StorageDeleteGuard.normalize(sampleExe) == ruleExe
+                {
+                    return true
+                }
+                return false
+            case .executable:
+                if let ruleExe = executablePath,
+                    let sampleExe = sample.executablePath
+                {
+                    return StorageDeleteGuard.normalize(sampleExe) == ruleExe
+                }
+                return !processNameHint.isEmpty && sample.name == processNameHint
+            }
+        }
+    }
+
+    func matches(rule: CPUWatchdogRule, sample: WatchdogProcessSample) -> Bool {
+        CompiledRuleMatcher(rule: rule).matches(sample: sample, currentPID: currentPID)
     }
 
     mutating func evaluate(
@@ -574,7 +596,8 @@ struct CPUWatchdogEngine: Sendable {
                 state.cooldownUntil = nil
             }
 
-            let matched = samples.filter { matches(rule: rule, sample: $0) }
+            let matcher = CompiledRuleMatcher(rule: rule)
+            let matched = samples.filter { matcher.matches(sample: $0, currentPID: currentPID) }
             state.matchedProcessCount = matched.count
             state.lastMatchedPIDs = matched.map(\.id.pid)
 

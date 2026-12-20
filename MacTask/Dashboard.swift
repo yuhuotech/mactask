@@ -247,8 +247,22 @@ struct Dashboard: View {
             Rectangle()
                 .fill(Theme.subtleSeparator(for: scheme))
                 .frame(height: 0.75)
-            detailBody(snapshot: snapshot, rows: rows)
-            inspectorDrawer(snapshot: snapshot, accent: headerTint)
+            let needsStorageDeleteContext =
+                monitor.section == .storage
+                && ((storage.mode == .categories && !storage.breadcrumbs.isEmpty)
+                    || storage.mode == .largeFiles
+                    || selectedStorageEntry != nil)
+            let storageDeleteContext: StorageDeleteGuard.ValidationContext? =
+                needsStorageDeleteContext
+                ? StorageDeleteGuard.ValidationContext(
+                    runningAppPaths: StorageDeleteGuard.runningAppBundlePaths(from: snapshot.rows),
+                    resolveRunningAppSymlinks: false
+                )
+                : nil
+            detailBody(
+                snapshot: snapshot, rows: rows, storageDeleteContext: storageDeleteContext)
+            inspectorDrawer(
+                snapshot: snapshot, accent: headerTint, storageDeleteContext: storageDeleteContext)
             Rectangle()
                 .fill(Theme.subtleSeparator(for: scheme))
                 .frame(height: 0.75)
@@ -733,7 +747,11 @@ struct Dashboard: View {
     }
 
     @ViewBuilder
-    private func detailBody(snapshot: Snapshot, rows: [ProcessRow]) -> some View {
+    private func detailBody(
+        snapshot: Snapshot,
+        rows: [ProcessRow],
+        storageDeleteContext: StorageDeleteGuard.ValidationContext?
+    ) -> some View {
         switch monitor.section {
         case .cpu, .memory:
             ProcessTable(
@@ -770,7 +788,7 @@ struct Dashboard: View {
                 cleaner: storageCleaner,
                 selectedEntry: $selectedStorageEntry,
                 query: monitor.query,
-                runningAppPaths: StorageDeleteGuard.runningAppBundlePaths(from: snapshot.rows),
+                deleteContext: storageDeleteContext,
                 onRequestDeleteEntry: { entry in
                     pendingStorageDelete = entry
                 },
@@ -818,7 +836,11 @@ struct Dashboard: View {
     }
 
     @ViewBuilder
-    private func inspectorDrawer(snapshot: Snapshot, accent: Color) -> some View {
+    private func inspectorDrawer(
+        snapshot: Snapshot,
+        accent: Color,
+        storageDeleteContext: StorageDeleteGuard.ValidationContext?
+    ) -> some View {
         switch monitor.section {
         case .cpu, .memory, .energy:
             if let selection = monitor.selection, let detail = inspectedProcess {
@@ -852,7 +874,7 @@ struct Dashboard: View {
                     StorageDetailDrawer(
                         detail: detail,
                         shareFraction: share,
-                        runningAppPaths: StorageDeleteGuard.runningAppBundlePaths(from: snapshot.rows),
+                        deleteContext: storageDeleteContext,
                         onDrillDown: entry.canDrillDown
                             ? {
                                 selectedStorageEntry = nil

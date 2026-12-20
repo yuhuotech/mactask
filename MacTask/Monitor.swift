@@ -71,8 +71,8 @@ final class Monitor: NSObject {
     private var visible: Set<Surface> = []
     private var sleeping = false
     private var screenAsleep = false
-    private var pollingGeneration: UInt64 = 0
-    private var statusGeneration: UInt64 = 0
+    @ObservationIgnored private var pollingGeneration: UInt64 = 0
+    @ObservationIgnored private var statusGeneration: UInt64 = 0
     @ObservationIgnored nonisolated(unsafe) private var polling: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var mainHideTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var statusPolling: Task<Void, Never>?
