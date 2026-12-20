@@ -1120,17 +1120,7 @@ actor WatchdogBackgroundSampler {
             previousCPU.removeAll(keepingCapacity: true)
             metaCache.removeAll(keepingCapacity: true)
         }
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        let stride = MemoryLayout<kinfo_proc>.stride
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return [] }
-        var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
-        let status = list.withUnsafeMutableBytes { bytes in
-            size = bytes.count
-            return sysctl(&mib, 4, bytes.baseAddress, &size, nil, 0)
-        }
-        guard status == 0 else { return [] }
-        list.removeLast(list.count - size / stride)
+        guard let list = try? DarwinSysctl.readProcessList() else { return [] }
 
         let nowTicks = mach_absolute_time()
         let elapsed = previousTime.map { nowTicks - $0 } ?? 0

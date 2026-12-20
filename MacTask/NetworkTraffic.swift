@@ -44,16 +44,9 @@ struct NetworkTraffic: Sendable {
     }
 
     static func read() throws -> NetworkTraffic {
-        var mib = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-        var size = 0
-        guard sysctl(&mib, 6, nil, &size, nil, 0) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var buffer = [UInt8](repeating: 0, count: size + 1024)
-        size = buffer.count
-        guard sysctl(&mib, 6, &buffer, &size, nil, 0) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        let buffer = try DarwinSysctl.readVariableBuffer(
+            mib: [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0], extraBytes: 1024)
+        let size = buffer.count
         var counters = [UInt16: Counter]()
         try buffer.withUnsafeBytes { raw in
             var offset = 0

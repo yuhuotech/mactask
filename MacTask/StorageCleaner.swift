@@ -227,17 +227,7 @@ enum StorageDeleteGuard {
 
     // 纯 Darwin 线程安全读取所有运行中 .app 的顶层包路径，避免后台线程触碰 NSWorkspace/CGS 引发竞态崩溃。
     static func runningAppBundlePaths() -> Set<String> {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        let stride = MemoryLayout<kinfo_proc>.stride
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return [] }
-        var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
-        let status = list.withUnsafeMutableBytes { bytes in
-            size = bytes.count
-            return sysctl(&mib, 4, bytes.baseAddress, &size, nil, 0)
-        }
-        guard status == 0 else { return [] }
-        list.removeLast(list.count - size / stride)
+        guard let list = try? DarwinSysctl.readProcessList() else { return [] }
 
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         var result = Set<String>()

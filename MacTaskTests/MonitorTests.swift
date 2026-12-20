@@ -276,4 +276,93 @@ struct MonitorTests {
         #expect(!monitor.isPollingActive)
         #expect(watchdog.isBackgroundPolling)
     }
+
+    @Test func darwinSysctlRetriesOnENOMEMAndFailsFastOnOtherErrors() throws {
+        let procStride = MemoryLayout<kinfo_proc>.stride
+
+        // 1. 进程表读取在连续两次 ENOMEM 后应逐轮扩大缓冲区余量并最终成功。
+        var procFillAttempts = 0
+        var observedCapacities: [Int] = []
+        let procs = try DarwinSysctl.readProcessList(maxAttempts: 4) { _, buffer, size in
+            if buffer == nil {
+                size = procStride * 2
+                return 0
+            }
+            procFillAttempts += 1
+            observedCapacities.append(size)
+            if procFillAttempts < 3 {
+                return ENOMEM
+            }
+            var sample = kinfo_proc()
+            sample.kp_proc.p_pid = 4242
+            withUnsafeBytes(of: &sample) { src in
+                buffer?.copyMemory(from: src.baseAddress!, byteCount: procStride)
+            }
+            size = procStride
+            return 0
+        }
+        #expect(procFillAttempts == 3)
+        #expect(observedCapacities.count == 3)
+        #expect(observedCapacities[1] > observedCapacities[0])
+        #expect(observedCapacities[2] > observedCapacities[1])
+        #expect(procs.count == 1 && procs[0].kp_proc.p_pid == 4242)
+
+        // 2. 重试耗尽应抛出 ENOMEM，非 ENOMEM（如 EPERM）应立即失败不重试。
+        var exhaustedCalls = 0
+        do {
+            _ = try DarwinSysctl.readProcessList(maxAttempts: 2) { _, buffer, size in
+                if buffer == nil {
+                    size = procStride
+                    return 0
+                }
+                exhaustedCalls += 1
+                return ENOMEM
+            }
+            Issue.record("expected ENOMEM after exhausting retries")
+        } catch let err as NSError {
+            #expect(err.domain == NSPOSIXErrorDomain && err.code == Int(ENOMEM))
+            #expect(exhaustedCalls == 2)
+        }
+
+        var permCalls = 0
+        do {
+            _ = try DarwinSysctl.readProcessList(maxAttempts: 5) { _, buffer, size in
+                if buffer == nil {
+                    size = procStride
+                    return 0
+                }
+                permCalls += 1
+                return EPERM
+            }
+            Issue.record("expected EPERM without retrying")
+        } catch let err as NSError {
+            #expect(err.domain == NSPOSIXErrorDomain && err.code == Int(EPERM))
+            #expect(permCalls == 1)
+        }
+
+        // 3. 通用字节缓冲区读取（用于 NET_RT_IFLIST2）同样应重试 ENOMEM 并精确裁剪长度。
+        var bufAttempts = 0
+        let payload: [UInt8] = [0xDE, 0xAD, 0xBE, 0xEF]
+        let bytes = try DarwinSysctl.readVariableBuffer(
+            mib: [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0], extraBytes: 16, maxAttempts: 3
+        ) { _, buffer, size in
+            if buffer == nil {
+                size = payload.count
+                return 0
+            }
+            bufAttempts += 1
+            if bufAttempts == 1 { return ENOMEM }
+            payload.withUnsafeBytes { src in
+                buffer?.copyMemory(from: src.baseAddress!, byteCount: payload.count)
+            }
+            size = payload.count
+            return 0
+        }
+        #expect(bufAttempts == 2)
+        #expect(bytes == payload)
+
+        // 4. 真实内核烟雾测试：应能读到当前测试进程 PID。
+        let live = try DarwinSysctl.readProcessList()
+        #expect(live.contains { $0.kp_proc.p_pid == getpid() })
+    }
 }

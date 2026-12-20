@@ -1,6 +1,97 @@
 import Darwin
 import Foundation
 
+enum DarwinSysctl {
+    typealias RawReader = (
+        _ mib: inout [Int32],
+        _ buffer: UnsafeMutableRawPointer?,
+        _ size: inout Int
+    ) -> Int32
+
+    private static func systemReader(
+        mib: inout [Int32],
+        buffer: UnsafeMutableRawPointer?,
+        size: inout Int
+    ) -> Int32 {
+        sysctl(&mib, UInt32(mib.count), buffer, &size, nil, 0) == 0 ? 0 : errno
+    }
+
+    static func readVariableBuffer(
+        mib: [Int32],
+        extraBytes: Int = 1024,
+        maxAttempts: Int = 5,
+        reader: RawReader = systemReader
+    ) throws -> [UInt8] {
+        var mutableMib = mib
+        let attempts = max(1, maxAttempts)
+        var lastError: Int32 = ENOMEM
+        for attempt in 0..<attempts {
+            var size = 0
+            let probeError = reader(&mutableMib, nil, &size)
+            guard probeError == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(probeError))
+            }
+            guard size > 0 else { return [] }
+            let slack = max(0, extraBytes) << min(attempt, 4)
+            var buffer = [UInt8](repeating: 0, count: size + slack)
+            var actualSize = buffer.count
+            let fillError = buffer.withUnsafeMutableBytes { raw in
+                reader(&mutableMib, raw.baseAddress, &actualSize)
+            }
+            if fillError == 0 {
+                let finalCount = min(actualSize, buffer.count)
+                if finalCount < buffer.count {
+                    buffer.removeLast(buffer.count - finalCount)
+                }
+                return buffer
+            }
+            lastError = fillError
+            guard fillError == ENOMEM else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(fillError))
+            }
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(lastError))
+    }
+
+    static func readProcessList(
+        maxAttempts: Int = 5,
+        reader: RawReader = systemReader
+    ) throws -> [kinfo_proc] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        let stride = MemoryLayout<kinfo_proc>.stride
+        let attempts = max(1, maxAttempts)
+        var lastError: Int32 = ENOMEM
+        for attempt in 0..<attempts {
+            var size = 0
+            let probeError = reader(&mib, nil, &size)
+            guard probeError == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(probeError))
+            }
+            guard size > 0 else { return [] }
+            // 两次 sysctl 之间可能有新进程 fork，遇 ENOMEM 时逐轮扩大余量重试。
+            let extraSlots = 64 << min(attempt, 4)
+            var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + extraSlots)
+            var actualSize = 0
+            let fillError = list.withUnsafeMutableBytes { bytes in
+                actualSize = bytes.count
+                return reader(&mib, bytes.baseAddress, &actualSize)
+            }
+            if fillError == 0 {
+                let count = min(actualSize / stride, list.count)
+                if count < list.count {
+                    list.removeLast(list.count - count)
+                }
+                return list
+            }
+            lastError = fillError
+            guard fillError == ENOMEM else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(fillError))
+            }
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(lastError))
+    }
+}
+
 actor SystemSampler {
     private struct ProcessUsageSample {
         let cpuTicks: UInt64
@@ -81,7 +172,7 @@ actor SystemSampler {
     }
 
     private func recordLightweightEnergyCheckpoint(now: Date) {
-        guard let list = try? processes() else { return }
+        guard let list = try? DarwinSysctl.readProcessList() else { return }
         var samples: [(id: ProcessID, totalEnergyNJ: UInt64)] = []
         samples.reserveCapacity(list.count)
         for entry in list {
@@ -188,26 +279,8 @@ actor SystemSampler {
         return Capacity(used: used, total: total)
     }
 
-    private func processes() throws -> [kinfo_proc] {
-        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        let stride = MemoryLayout<kinfo_proc>.stride
-        var size = 0
-        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        // 两次 sysctl 之间可能有新进程启动。
-        var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
-        let status = list.withUnsafeMutableBytes { bytes in
-            size = bytes.count
-            return sysctl(&mib, 4, bytes.baseAddress, &size, nil, 0)
-        }
-        guard status == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-        list.removeLast(list.count - size / stride)
-        return list
-    }
-
     private func readProcesses(into result: inout Snapshot, now: Date) throws {
-        let list = try processes()
+        let list = try DarwinSysctl.readProcessList()
         // ri_user_time、ri_system_time 和 mach_absolute_time 使用相同的时基。
         let time = mach_absolute_time()
         let elapsed = previousTime.map { time - $0 } ?? 0
