@@ -774,6 +774,52 @@ struct EnergyAndWatchdogTests {
             rules: [singleKillRule], samples: [mainProc, helperHigh], now: baseTime.addingTimeInterval(350))
         #expect(singleTriggers.count == 1)
         #expect(singleTriggers[0].targets.map(\.id.pid) == [201])
+
+        // 3. 热身帧 (cpu == nil) 不应消耗 lastEvaluatedAt，紧随其后的首帧有效 CPU 必须立即计入超标。
+        var freshEngine = CPUWatchdogEngine(currentPID: 999)
+        let slowRule = CPUWatchdogRule(
+            name: "SlowInterval",
+            targetKind: .application,
+            appBundlePath: "/Applications/Google Chrome.app/",
+            cpuThreshold: 100,
+            consecutiveChecks: 1,
+            checkIntervalSeconds: 60,
+            action: .notifyOnly
+        ).sanitized()
+        #expect(slowRule.appBundlePath == "/Applications/Google Chrome.app")
+        #expect(slowRule.canAutoRestart)
+        let tildeRule = CPUWatchdogRule(
+            name: "UserBin", targetKind: .executable, executablePath: "~/bin/worker/"
+        ).sanitized()
+        #expect(tildeRule.executablePath == NSHomeDirectory() + "/bin/worker")
+        #expect(freshEngine.evaluate(rules: [slowRule], samples: [warmupSample], now: baseTime).isEmpty)
+        let afterWarmup = freshEngine.evaluate(
+            rules: [slowRule], samples: [helperHigh], now: baseTime.addingTimeInterval(1))
+        #expect(afterWarmup.count == 1)
+
+        // 4. 系统时钟回拨（NTP 校时）后规则不能陷入长时间冻结，仍能按正常节拍恢复评估。
+        var clockEngine = CPUWatchdogEngine(currentPID: 999)
+        let clockRule = CPUWatchdogRule(
+            name: "ClockRule",
+            targetKind: .application,
+            appBundlePath: "/Applications/Google Chrome.app",
+            cpuThreshold: 100,
+            consecutiveChecks: 2,
+            checkIntervalSeconds: 60,
+            action: .notifyOnly,
+            cooldownSeconds: 60
+        )
+        #expect(
+            clockEngine.evaluate(rules: [clockRule], samples: [helperHigh], now: baseTime.addingTimeInterval(1000))
+                .isEmpty)
+        #expect(clockEngine.runtime(for: clockRule.id).consecutiveHits == 1)
+        // 时钟回拨 500 秒后继续正常采样两次，必须能触发而非冻结 500 秒。
+        #expect(
+            clockEngine.evaluate(rules: [clockRule], samples: [helperHigh], now: baseTime.addingTimeInterval(500))
+                .isEmpty)
+        let recovered = clockEngine.evaluate(
+            rules: [clockRule], samples: [helperHigh], now: baseTime.addingTimeInterval(560))
+        #expect(recovered.count == 1)
     }
 
     @MainActor @Test func watchdogExecutorHandlesAllActionsCustomCommandAndLiveSubprocess() async throws {
@@ -1132,6 +1178,61 @@ struct EnergyAndWatchdogTests {
         let selfBg = try #require(secondBg.first { $0.id.pid == getpid() })
         #expect(selfBg.cpu != nil)
         #expect(selfBg.executablePath != nil)
+    }
+
+    @MainActor @Test func watchdogDoesNotRetriggerOrTripBreakerWhileActionIsInFlight() async throws {
+        let fm = FileManager.default
+        let tempFile = fm.temporaryDirectory.appendingPathComponent(
+            "mactask-wd-inflight-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: tempFile) }
+
+        // 模拟优雅退出耗时超过冷却时间（例如 gracefulTimeout=20s，cooldown=10s）。
+        let gate = AsyncStream<Void>.makeStream()
+        let executor = WatchdogActionExecutor(
+            terminateProcess: { _, mode in .signalSent(mode) },
+            isProcessAlive: { _, _ in true },
+            sleep: { _ in
+                for await _ in gate.stream { break }
+            },
+            launchApp: { _, _ in },
+            runCommand: { _ in },
+            fileExists: { _ in true }
+        )
+        let controller = CPUWatchdogController(storageURL: tempFile, executor: executor, currentPID: 999)
+        defer { controller.setSleeping(true) }
+        controller.setMonitorPollingActive(true)
+
+        let rule = CPUWatchdogRule(
+            name: "SlowExit",
+            targetKind: .application,
+            appBundlePath: "/Applications/SlowExit.app",
+            cpuThreshold: 80,
+            consecutiveChecks: 1,
+            checkIntervalSeconds: 2,
+            action: .killAndRestart,
+            gracefulTimeoutSeconds: 20,
+            cooldownSeconds: 10,
+            maxRestartsPerWindow: 1,
+            sendSystemNotification: false
+        )
+        controller.addOrUpdateRule(rule)
+
+        let sample = WatchdogProcessSample(
+            id: ProcessID(pid: 888, start: 1), name: "SlowExit", cpu: 150,
+            executablePath: "/Applications/SlowExit.app/Contents/MacOS/SlowExit")
+        let t0 = Date(timeIntervalSince1970: 90_000)
+
+        // t=0 触发第 1 次执行，此时执行器正阻塞在优雅退出等待中。
+        controller.evaluateSamples([sample], now: t0)
+        // t=15 已超过 cooldownSeconds(10)，但第 1 次执行仍在途：绝不能重复记账重启次数或静默熔断！
+        controller.evaluateSamples([sample], now: t0.addingTimeInterval(15))
+        #expect(controller.runtimeByRule[rule.id]?.circuitBroken == false)
+        #expect(controller.runtimeByRule[rule.id]?.restartTimestamps.count == 1)
+
+        // 释放阻塞使任务收尾。
+        gate.continuation.finish()
+        try await waitUntil { !controller.events.isEmpty }
+        #expect(controller.events.count == 1)
     }
 
     // MARK: - 渐进式续航估算器与零新增定时器搭车采样

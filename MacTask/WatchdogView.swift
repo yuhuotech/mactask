@@ -518,11 +518,16 @@ struct WatchdogRuleEditorSheet: View {
 
     private var canSave: Bool {
         let hasName = !rule.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasTarget =
-            rule.normalizedAppBundlePath != nil
-            || !(rule.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            || !rule.processNameHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasName && hasTarget
+        guard hasName else { return false }
+        switch rule.targetKind {
+        case .application:
+            return rule.normalizedAppBundlePath != nil
+                || !(rule.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || rule.normalizedExecutablePath != nil
+        case .executable:
+            return rule.normalizedExecutablePath != nil
+                || !rule.processNameHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     var body: some View {
@@ -1096,7 +1101,23 @@ struct WatchdogRuleEditorSheet: View {
 
     private func applyProcessSelection(_ row: ProcessRow) {
         let detail = ProcessInspector.inspect(pid: row.id.pid, fallbackName: row.name)
-        let draft = CPUWatchdogRule.draft(from: detail)
+        var draft = CPUWatchdogRule.draft(from: detail)
+        // 若进程在点选瞬间刚好退出导致 inspect 读不到路径，回退沿用快照已知的 executablePath。
+        if draft.appBundlePath == nil, draft.executablePath == nil, let fallbackExe = row.executablePath {
+            let revealed = InspectorFormat.revealPath(from: fallbackExe)
+            if revealed.hasSuffix(".app") {
+                draft.targetKind = .application
+                draft.appBundlePath = revealed
+                draft.executablePath = fallbackExe
+                let appName = URL(fileURLWithPath: revealed).deletingPathExtension().lastPathComponent
+                if !appName.isEmpty { draft.name = appName }
+                draft.action = .killAndRestart
+            } else {
+                draft.targetKind = .executable
+                draft.executablePath = fallbackExe
+                draft.action = .terminateGracefulThenForce
+            }
+        }
         rule.name = draft.name
         rule.targetKind = draft.targetKind
         rule.bundleIdentifier = draft.bundleIdentifier

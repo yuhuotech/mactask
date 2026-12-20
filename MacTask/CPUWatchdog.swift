@@ -136,11 +136,21 @@ struct CPUWatchdogRule: Identifiable, Codable, Equatable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    static func normalizePath(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let normalized = StorageDeleteGuard.normalize(expanded)
+        return normalized.isEmpty ? nil : normalized
+    }
+
     var normalizedAppBundlePath: String? {
-        guard let raw = appBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        return InspectorFormat.revealPath(from: raw)
+        guard let normalized = Self.normalizePath(appBundlePath ?? "") else { return nil }
+        return InspectorFormat.revealPath(from: normalized)
+    }
+
+    var normalizedExecutablePath: String? {
+        Self.normalizePath(executablePath ?? "")
     }
 
     var canAutoRestart: Bool {
@@ -221,11 +231,11 @@ struct CPUWatchdogRule: Identifiable, Codable, Equatable, Sendable {
         copy.gracefulTimeoutSeconds = min(max(1, gracefulTimeoutSeconds), 60)
         copy.cooldownSeconds = min(max(10, cooldownSeconds), 86_400)
         copy.maxRestartsPerWindow = min(max(1, maxRestartsPerWindow), 20)
-        if let bundle = copy.appBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            copy.appBundlePath = bundle.isEmpty ? nil : InspectorFormat.revealPath(from: bundle)
+        if let bundle = copy.appBundlePath {
+            copy.appBundlePath = Self.normalizePath(bundle).map(InspectorFormat.revealPath(from:))
         }
-        if let exe = copy.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines) {
-            copy.executablePath = exe.isEmpty ? nil : exe
+        if let exe = copy.executablePath {
+            copy.executablePath = Self.normalizePath(exe)
         }
         if let bid = copy.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) {
             copy.bundleIdentifier = bid.isEmpty ? nil : bid
@@ -515,7 +525,7 @@ struct CPUWatchdogEngine: Sendable {
         switch rule.targetKind {
         case .application:
             if let ruleApp = rule.normalizedAppBundlePath, let sampleApp = sample.appBundlePath,
-                sampleApp == ruleApp
+                StorageDeleteGuard.normalize(sampleApp) == ruleApp
             {
                 return true
             }
@@ -524,17 +534,18 @@ struct CPUWatchdogEngine: Sendable {
             {
                 return true
             }
-            if let ruleExe = rule.executablePath, !ruleExe.isEmpty,
-                let sampleExe = sample.executablePath, sampleExe == ruleExe
+            if let ruleExe = rule.normalizedExecutablePath,
+                let sampleExe = sample.executablePath,
+                StorageDeleteGuard.normalize(sampleExe) == ruleExe
             {
                 return true
             }
             return false
         case .executable:
-            if let ruleExe = rule.executablePath, !ruleExe.isEmpty,
+            if let ruleExe = rule.normalizedExecutablePath,
                 let sampleExe = sample.executablePath
             {
-                return sampleExe == ruleExe
+                return StorageDeleteGuard.normalize(sampleExe) == ruleExe
             }
             return !rule.processNameHint.isEmpty && sample.name == rule.processNameHint
         }
@@ -543,7 +554,8 @@ struct CPUWatchdogEngine: Sendable {
     mutating func evaluate(
         rules: [CPUWatchdogRule],
         samples: [WatchdogProcessSample],
-        now: Date
+        now: Date,
+        inFlightRuleIDs: Set<UUID> = []
     ) -> [WatchdogTrigger] {
         let activeIDs = Set(rules.map(\.id))
         states = states.filter { activeIDs.contains($0.key) }
@@ -551,7 +563,16 @@ struct CPUWatchdogEngine: Sendable {
         var triggers: [WatchdogTrigger] = []
         for rule in rules {
             var state = states[rule.id] ?? WatchdogRuleRuntime()
-            state.restartTimestamps.removeAll { now.timeIntervalSince($0) > Self.restartWindowSeconds }
+            state.restartTimestamps.removeAll { ts in
+                let age = now.timeIntervalSince(ts)
+                return age > Self.restartWindowSeconds || age < 0
+            }
+            if let cooldownUntil = state.cooldownUntil,
+                cooldownUntil.timeIntervalSince(now) > Double(rule.cooldownSeconds)
+            {
+                // 系统时钟回拨导致冷却截止时间异常靠后时自动解除，避免规则长期失效。
+                state.cooldownUntil = nil
+            }
 
             let matched = samples.filter { matches(rule: rule, sample: $0) }
             state.matchedProcessCount = matched.count
@@ -564,35 +585,40 @@ struct CPUWatchdogEngine: Sendable {
                 continue
             }
 
-            if state.circuitBroken {
+            if state.circuitBroken || inFlightRuleIDs.contains(rule.id) {
                 state.consecutiveHits = 0
                 state.lastObservedCPU = Self.measuredCPU(for: rule.aggregation, matched: matched)
                 states[rule.id] = state
                 continue
             }
 
-            // 遵守每条规则的检测间隔，防止高频快照提前累计次数。
-            if let lastEval = state.lastEvaluatedAt,
-                now.timeIntervalSince(lastEval) < Double(rule.checkIntervalSeconds) - Self.intervalJitterTolerance
-            {
-                state.lastObservedCPU = Self.measuredCPU(for: rule.aggregation, matched: matched)
-                states[rule.id] = state
-                continue
+            // 遵守每条规则的检测间隔，防止高频快照提前累计次数；遇到时钟回拨则重置节拍基线而非冻结评估。
+            if let lastEval = state.lastEvaluatedAt {
+                let elapsed = now.timeIntervalSince(lastEval)
+                if elapsed < 0 {
+                    state.lastEvaluatedAt = nil
+                    state.consecutiveHits = 0
+                } else if elapsed < Double(rule.checkIntervalSeconds) - Self.intervalJitterTolerance {
+                    state.lastObservedCPU = Self.measuredCPU(for: rule.aggregation, matched: matched)
+                    states[rule.id] = state
+                    continue
+                }
             }
-            state.lastEvaluatedAt = now
 
             guard !matched.isEmpty else {
                 state.consecutiveHits = 0
                 state.lastObservedCPU = nil
+                state.lastEvaluatedAt = nil
                 states[rule.id] = state
                 continue
             }
 
             guard let measured = Self.measuredCPU(for: rule.aggregation, matched: matched) else {
-                // 首帧热身阶段尚无 CPU 读数，跳过本次不误清也不递增。
+                // 首帧热身阶段尚无 CPU 读数，跳过本次且不消耗 lastEvaluatedAt。
                 states[rule.id] = state
                 continue
             }
+            state.lastEvaluatedAt = now
             state.lastObservedCPU = measured
 
             if let cooldownUntil = state.cooldownUntil, now < cooldownUntil {
@@ -1217,8 +1243,13 @@ final class CPUWatchdogController {
     private var engine: CPUWatchdogEngine
     private var monitorPollingActive = false
     private var sleeping = false
-    private var backgroundTask: Task<Void, Never>?
+    private var backgroundGeneration: UInt64 = 0
+    @ObservationIgnored nonisolated(unsafe) private var backgroundTask: Task<Void, Never>?
     private var inFlightRules: Set<UUID> = []
+
+    deinit {
+        backgroundTask?.cancel()
+    }
 
     var enabledRuleCount: Int {
         rules.filter(\.enabled).count
@@ -1361,7 +1392,8 @@ final class CPUWatchdogController {
             syncRuntimeSnapshot()
             return
         }
-        let triggers = engine.evaluate(rules: rules, samples: samples, now: now)
+        let triggers = engine.evaluate(
+            rules: rules, samples: samples, now: now, inFlightRuleIDs: inFlightRules)
         syncRuntimeSnapshot()
         for trigger in triggers {
             dispatchTrigger(trigger, now: now)
@@ -1424,18 +1456,23 @@ final class CPUWatchdogController {
         // UI 可见时直接复用 Monitor 的进程采样，不重复扫描；仅当 UI 关闭且有启用规则时开启轻量后台巡检。
         let shouldRunBackground = isActivelyMonitoring && !monitorPollingActive
         guard shouldRunBackground else {
+            backgroundGeneration &+= 1
             backgroundTask?.cancel()
             backgroundTask = nil
             isBackgroundPolling = false
             return
         }
         guard backgroundTask == nil else { return }
+        backgroundGeneration &+= 1
+        let generation = backgroundGeneration
         isBackgroundPolling = true
         backgroundTask = Task.detached(priority: .utility) { [weak self, backgroundSampler] in
             var first = true
             while !Task.isCancelled {
                 let shouldContinue = await MainActor.run { [weak self] () -> (active: Bool, minInterval: Int) in
-                    guard let self, self.isActivelyMonitoring, !self.monitorPollingActive else {
+                    guard let self, self.backgroundGeneration == generation,
+                        self.isActivelyMonitoring, !self.monitorPollingActive
+                    else {
                         return (false, 60)
                     }
                     let minInterval = self.rules.filter(\.enabled).map(\.checkIntervalSeconds).min() ?? 60
@@ -1448,7 +1485,8 @@ final class CPUWatchdogController {
                 if !first {
                     let evaluatedAt = Date()
                     await MainActor.run { [weak self] in
-                        self?.evaluateSamples(samples, now: evaluatedAt)
+                        guard let self, self.backgroundGeneration == generation else { return }
+                        self.evaluateSamples(samples, now: evaluatedAt)
                     }
                 }
                 // 按规则最小检测周期动态拉长后台巡检间隔（上限 30s），并放宽 Timer Coalescing 容差以减少唤醒。
@@ -1462,8 +1500,9 @@ final class CPUWatchdogController {
                 }
             }
             await MainActor.run { [weak self] in
-                self?.isBackgroundPolling = false
-                self?.backgroundTask = nil
+                guard let self, self.backgroundGeneration == generation else { return }
+                self.isBackgroundPolling = false
+                self.backgroundTask = nil
             }
         }
     }
