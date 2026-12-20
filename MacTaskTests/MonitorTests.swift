@@ -237,4 +237,43 @@ struct MonitorTests {
         monitor.markProcessTerminated(pid: 777, expectedStartMicros: nil, message: "已结束")
         #expect(monitor.snapshot.rows.isEmpty && monitor.selection == nil)
     }
+
+    @MainActor @Test func sleepNotifiesPollingStoppedSoWatchdogResumesBackgroundPollingOnWake() async throws {
+        let fm = FileManager.default
+        let tempFile = fm.temporaryDirectory.appendingPathComponent("mactask-wd-sleep-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: tempFile) }
+
+        let monitor = Monitor(mainOcclusionGrace: .zero)
+        let watchdog = CPUWatchdogController(storageURL: tempFile, currentPID: 999)
+        defer {
+            monitor.setSleeping(true)
+            watchdog.setSleeping(true)
+        }
+        watchdog.addOrUpdateRule(
+            CPUWatchdogRule(
+                name: "Demo", targetKind: .application, appBundlePath: "/Applications/Demo.app",
+                checkIntervalSeconds: 2)
+        )
+        watchdog.attach(to: monitor)
+
+        // 主窗口打开时由 Monitor 驱动快照，Watchdog 无需重复后台巡检。
+        monitor.setVisible(.main, true)
+        #expect(monitor.isPollingActive)
+        #expect(!watchdog.isBackgroundPolling)
+
+        // 整机休眠时必须通知 onPollingStateChange(false)；若休眠期间主窗口隐藏，唤醒后 Watchdog 必须恢复后台巡检。
+        var pollingEvents: [Bool] = []
+        let originalCallback = monitor.onPollingStateChange
+        monitor.onPollingStateChange = { active in
+            pollingEvents.append(active)
+            originalCallback?(active)
+        }
+
+        monitor.setSleeping(true)
+        #expect(pollingEvents == [false])
+        monitor.setVisible(.main, false)
+        monitor.setSleeping(false)
+        #expect(!monitor.isPollingActive)
+        #expect(watchdog.isBackgroundPolling)
+    }
 }

@@ -66,13 +66,17 @@ final class Monitor: NSObject {
     var onSleepStateChange: ((Bool) -> Void)?
     private let sampler = SystemSampler()
     private let mainOcclusionGrace: Duration
+    private let workspaceNotificationCenter: NotificationCenter
     private let visibleSurfaceFlag = OSAllocatedUnfairLock(initialState: false)
     private var visible: Set<Surface> = []
     private var sleeping = false
     private var screenAsleep = false
-    private var polling: Task<Void, Never>?
-    private var mainHideTask: Task<Void, Never>?
-    private var statusPolling: Task<Void, Never>?
+    private var pollingGeneration: UInt64 = 0
+    private var statusGeneration: UInt64 = 0
+    @ObservationIgnored nonisolated(unsafe) private var polling: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var mainHideTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var statusPolling: Task<Void, Never>?
+    @ObservationIgnored private var pendingSleepReset: Task<Void, Never>?
 
     private var isPowerPaused: Bool { sleeping || screenAsleep }
     var isPollingActive: Bool { polling != nil && !isPowerPaused }
@@ -85,6 +89,7 @@ final class Monitor: NSObject {
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
     ) {
         self.mainOcclusionGrace = mainOcclusionGrace
+        self.workspaceNotificationCenter = workspaceNotificationCenter
         super.init()
         workspaceNotificationCenter.addObserver(
             self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -95,6 +100,13 @@ final class Monitor: NSObject {
         workspaceNotificationCenter.addObserver(
             self, selector: #selector(screenDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         startStatusPolling()
+    }
+
+    deinit {
+        workspaceNotificationCenter.removeObserver(self)
+        mainHideTask?.cancel()
+        polling?.cancel()
+        statusPolling?.cancel()
     }
 
     @objc private func willSleep() { setSleeping(true) }
@@ -146,18 +158,28 @@ final class Monitor: NSObject {
         mainVisible = visible.contains(.main) && !isPowerPaused
     }
 
+    private func stopPolling() {
+        pollingGeneration &+= 1
+        let wasActive = polling != nil
+        polling?.cancel()
+        polling = nil
+        if wasActive { onPollingStateChange?(false) }
+    }
+
+    private func stopStatusPolling() {
+        statusGeneration &+= 1
+        statusPolling?.cancel()
+        statusPolling = nil
+    }
+
     func setScreenAsleep(_ value: Bool) {
         guard screenAsleep != value else { return }
         screenAsleep = value
         if screenAsleep {
             mainHideTask?.cancel()
             mainHideTask = nil
-            statusPolling?.cancel()
-            statusPolling = nil
-            let wasActive = polling != nil
-            polling?.cancel()
-            polling = nil
-            if wasActive { onPollingStateChange?(false) }
+            stopStatusPolling()
+            stopPolling()
         } else if !sleeping {
             startStatusPolling()
         }
@@ -171,15 +193,13 @@ final class Monitor: NSObject {
         if sleeping {
             mainHideTask?.cancel()
             mainHideTask = nil
-            statusPolling?.cancel()
-            statusPolling = nil
-            polling?.cancel()
-            polling = nil
+            stopStatusPolling()
+            stopPolling()
             snapshot = Snapshot()
             history = []
             energyHistory = []
             updateStatus(StatusReading())
-            Task.detached(priority: .utility) { [sampler] in
+            pendingSleepReset = Task.detached(priority: .utility) { [sampler] in
                 await sampler.handleSystemSleep()
             }
         } else if !screenAsleep {
@@ -260,8 +280,14 @@ final class Monitor: NSObject {
 
     private func startStatusPolling() {
         guard statusPolling == nil, !isPowerPaused else { return }
+        statusGeneration &+= 1
+        let generation = statusGeneration
+        let sleepReset = pendingSleepReset
         let initialKey = status.displayKey
         statusPolling = Task.detached(priority: .utility) { [weak self, sampler, visibleSurfaceFlag] in
+            if let sleepReset {
+                await sleepReset.value
+            }
             var first = true
             var lastPublishedKey = initialKey
             while !Task.isCancelled, self != nil {
@@ -271,7 +297,8 @@ final class Monitor: NSObject {
                 if key != lastPublishedKey {
                     lastPublishedKey = key
                     await MainActor.run { [weak self] in
-                        self?.updateStatus(reading)
+                        guard let self, self.statusGeneration == generation, !self.isPowerPaused else { return }
+                        self.updateStatus(reading)
                     }
                 }
                 let uiVisible = visibleSurfaceFlag.withLock { $0 }
@@ -286,7 +313,8 @@ final class Monitor: NSObject {
                     return
                 } catch {
                     await MainActor.run { [weak self] in
-                        self?.notice = error.localizedDescription
+                        guard let self, self.statusGeneration == generation else { return }
+                        self.notice = error.localizedDescription
                     }
                     return
                 }
@@ -296,13 +324,13 @@ final class Monitor: NSObject {
 
     private func updatePolling() {
         guard !visible.isEmpty, !isPowerPaused else {
-            let wasActive = polling != nil
-            polling?.cancel()
-            polling = nil
-            if wasActive { onPollingStateChange?(false) }
+            stopPolling()
             return
         }
         guard polling == nil else { return }
+        pollingGeneration &+= 1
+        let generation = pollingGeneration
+        let sleepReset = pendingSleepReset
         let preserveExistingRows = !snapshot.rows.isEmpty
         if !preserveExistingRows {
             snapshot = Snapshot()
@@ -310,13 +338,16 @@ final class Monitor: NSObject {
             energyHistory = []
         }
         polling = Task.detached(priority: .utility) { [weak self, sampler] in
+            if let sleepReset {
+                await sleepReset.value
+            }
             var first = true
             while !Task.isCancelled, self != nil {
                 let next = await sampler.sample(reset: first)
                 guard !Task.isCancelled else { return }
                 let isFirstFrame = first
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.pollingGeneration == generation, !self.isPowerPaused else { return }
                     if isFirstFrame && preserveExistingRows && next.processError == nil {
                         // 长时间遮挡或熄屏恢复首帧仅重建 CPU 基线，保留旧列表避免空白闪屏和排序跳动。
                         self.applyWarmup(next)
@@ -331,10 +362,9 @@ final class Monitor: NSObject {
                     return
                 } catch {
                     await MainActor.run { [weak self] in
-                        guard let self else { return }
+                        guard let self, self.pollingGeneration == generation else { return }
                         self.notice = error.localizedDescription
-                        self.polling = nil
-                        self.onPollingStateChange?(false)
+                        self.stopPolling()
                     }
                     return
                 }
