@@ -365,4 +365,65 @@ struct MonitorTests {
         let live = try DarwinSysctl.readProcessList()
         #expect(live.contains { $0.kp_proc.p_pid == getpid() })
     }
+
+    @MainActor @Test func mainWindowActivationWindowObserverAndMemoryReclaimFreeze() async throws {
+        _ = NSApplication.shared
+        let center = NotificationCenter()
+        let monitor = Monitor(mainOcclusionGrace: .zero, workspaceNotificationCenter: center)
+        defer { monitor.setSleeping(true) }
+
+        var dockEvents: [Bool] = []
+        var openCalls = 0
+        monitor.onDockVisibilityChange = { dockEvents.append($0) }
+        monitor.openMainWindow = { openCalls += 1 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200), styleMask: [.titled],
+            backing: .buffered, defer: true)
+        monitor.mainWindow = window
+        monitor.showMainWindow()
+        #expect(monitor.isMainWindowOpen)
+        #expect(openCalls == 1)
+        #expect(dockEvents == [true])
+        // 等待 showMainWindow 内 DispatchQueue.main.async 下一轮 RunLoop 补激活完成并清理行为标记。
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!window.collectionBehavior.contains(.moveToActiveSpace))
+
+        // WindowObserver.View 挂入窗口后应响应遮挡状态变化与关闭通知，并在移出窗口后解绑。
+        let observerView = WindowObserver.View()
+        var visibilityCallbacks: [Bool] = []
+        var closeCount = 0
+        observerView.changed = { _, visible in visibilityCallbacks.append(visible) }
+        observerView.closed = { closeCount += 1 }
+        window.contentView?.addSubview(observerView)
+        #expect(visibilityCallbacks.count == 1)
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        #expect(visibilityCallbacks.count == 2)
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: window)
+        #expect(closeCount == 1)
+        observerView.removeFromSuperview()
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: window)
+        #expect(closeCount == 1)
+
+        // 内存回收期间 apply() 应冻结旧内存读数与进程列表，防止回收瞬时抖动污染 UI。
+        let originalRow = ProcessRow(id: ProcessID(pid: 10, start: 1), name: "Keep", cpu: 5, memory: 2048)
+        let baseline = Snapshot(
+            timestamp: Date(), cpu: 10, memory: Capacity(used: 100, total: 1000), rows: [originalRow])
+        monitor.apply(baseline)
+        monitor.setMemoryReclaimActive(true)
+        let noisyRow = ProcessRow(id: ProcessID(pid: 99, start: 2), name: "Spike", cpu: 99, memory: 9999)
+        let duringReclaim = Snapshot(
+            timestamp: Date(), cpu: 25, memory: Capacity(used: 950, total: 1000), rows: [noisyRow])
+        monitor.apply(duringReclaim)
+        #expect(monitor.snapshot.memory?.used == baseline.memory?.used)
+        #expect(monitor.snapshot.rows == [originalRow])
+        #expect(monitor.snapshot.cpu == 25)
+        let reclaimed = Capacity(used: 80, total: 1000)
+        monitor.applyReclaimedMemory(reclaimed)
+        #expect(!monitor.isReclaimingMemory)
+        #expect(monitor.snapshot.memory?.used == reclaimed.used)
+        monitor.apply(duringReclaim)
+        #expect(monitor.snapshot.memory?.used == duringReclaim.memory?.used)
+        #expect(monitor.snapshot.rows == [noisyRow])
+    }
 }
