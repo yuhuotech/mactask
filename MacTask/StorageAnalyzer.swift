@@ -687,6 +687,20 @@ enum StorageScanEngine {
     }
 }
 
+func runDetachedCancellable<T: Sendable>(
+    priority: TaskPriority = .utility,
+    operation: @escaping @Sendable () -> T
+) async -> T {
+    let task = Task.detached(priority: priority) {
+        operation()
+    }
+    return await withTaskCancellationHandler {
+        await task.value
+    } onCancel: {
+        task.cancel()
+    }
+}
+
 @MainActor
 @Observable
 final class StorageAnalyzer {
@@ -710,8 +724,8 @@ final class StorageAnalyzer {
     @ObservationIgnored private let largeFileThreshold: UInt64
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
-    @ObservationIgnored private var scanTask: Task<Void, Never>?
-    @ObservationIgnored private var drillTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var scanTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var drillTask: Task<Void, Never>?
 
     init(
         specs: [StorageCategorySpec] = StorageCategorySpec.defaultSpecs(),
@@ -743,6 +757,8 @@ final class StorageAnalyzer {
         if let activeObserver {
             notificationCenter.removeObserver(activeObserver)
         }
+        scanTask?.cancel()
+        drillTask?.cancel()
     }
 
     var currentItems: [StorageEntry] {
@@ -790,7 +806,7 @@ final class StorageAnalyzer {
         let breakdownProvider = self.breakdownProvider
 
         scanTask = Task { [weak self] in
-            let currentBreakdown = await Task.detached(priority: .utility) { breakdownProvider() }.value
+            let currentBreakdown = await runDetachedCancellable(priority: .utility) { breakdownProvider() }
             guard !Task.isCancelled, let self else { return }
             self.breakdown = currentBreakdown
 
@@ -802,7 +818,8 @@ final class StorageAnalyzer {
                 guard !Task.isCancelled else { return }
                 self.scanningLabel = spec.name
                 let existingLarge = largeItems
-                let step = await Task.detached(priority: .utility) { () -> (StorageEntry, [StorageEntry])? in
+                let step = await runDetachedCancellable(priority: .utility) {
+                    () -> (StorageEntry, [StorageEntry])? in
                     var localLarge = existingLarge
                     var counter = 0
                     do {
@@ -817,7 +834,7 @@ final class StorageAnalyzer {
                     } catch {
                         return nil
                     }
-                }.value
+                }
 
                 guard !Task.isCancelled, let step else { return }
                 accumulated.append(step.0)
@@ -865,7 +882,7 @@ final class StorageAnalyzer {
         let url = URL(fileURLWithPath: path)
         let threshold = self.largeFileThreshold
         drillTask = Task { [weak self] in
-            let scanned = await Task.detached(priority: .utility) { () -> [StorageEntry]? in
+            let scanned = await runDetachedCancellable(priority: .utility) { () -> [StorageEntry]? in
                 var dummyLarge: [StorageEntry] = []
                 var counter = 0
                 do {
@@ -882,7 +899,7 @@ final class StorageAnalyzer {
                 } catch {
                     return nil
                 }
-            }.value
+            }
             guard !Task.isCancelled, let self else { return }
             self.loadingSubfolder = false
             if let scanned {
@@ -928,7 +945,7 @@ final class StorageAnalyzer {
         let title = StorageScanEngine.shortDisplayPath(directoryURL.path)
         let path = directoryURL.path
         drillTask = Task { [weak self] in
-            let scanned = await Task.detached(priority: .utility) { () -> [StorageEntry]? in
+            let scanned = await runDetachedCancellable(priority: .utility) { () -> [StorageEntry]? in
                 var dummyLarge: [StorageEntry] = []
                 var counter = 0
                 do {
@@ -945,7 +962,7 @@ final class StorageAnalyzer {
                 } catch {
                     return nil
                 }
-            }.value
+            }
             guard !Task.isCancelled, let self else { return }
             self.loadingSubfolder = false
             if let scanned {

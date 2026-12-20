@@ -947,8 +947,12 @@ final class StorageCleaner {
     @ObservationIgnored private let fullDiskAccessProvider: @Sendable () -> Bool
     @ObservationIgnored private let executor: StorageCleanupExecutor
     @ObservationIgnored private let snapshotReader: @Sendable () -> LocalSnapshotSummary?
-    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var cleanTask: Task<Void, Never>?
+
+    deinit {
+        scanTask?.cancel()
+    }
 
     init(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -1005,13 +1009,14 @@ final class StorageCleaner {
         let snapshotReader = self.snapshotReader
 
         scanTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
+            let result = await runDetachedCancellable(priority: .utility) {
                 () -> ([CleanupCategory], LocalSnapshotSummary?)? in
                 guard let cats = try? StorageCleanupEngine.scanAll(home: home, hasFullDiskAccess: granted)
                 else { return nil }
+                guard !Task.isCancelled else { return nil }
                 let snaps = snapshotReader()
                 return (cats, snaps)
-            }.value
+            }
             guard !Task.isCancelled, let self else { return }
             if let result {
                 self.categories = result.0

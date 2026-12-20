@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -350,5 +351,94 @@ struct StorageCleanupTests {
         analyzer.applyDeletedPaths([dmgFile.path])
         #expect(!analyzer.currentItems.contains { $0.name == "App.dmg" })
         #expect(!analyzer.largeFiles.contains { $0.name == "App.dmg" })
+    }
+
+    @MainActor @Test func cancellingStorageAnalyzerAndCleanerPropagatesToDetachedDiskWork() async throws {
+        final class CancelProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var sawCancellation = false
+            private var callCount = 0
+
+            func markEnteredAndWaitForCancel() -> Bool {
+                let shouldBlock = lock.withLock { () -> Bool in
+                    callCount += 1
+                    // Skip initial synchronous init() call; block on the detached rescan call.
+                    guard callCount >= 3 else { return false }
+                    entered = true
+                    return true
+                }
+                guard shouldBlock else { return false }
+                let deadline = ContinuousClock.now + .milliseconds(800)
+                while ContinuousClock.now < deadline {
+                    if Task.isCancelled {
+                        lock.withLock { sawCancellation = true }
+                        return true
+                    }
+                    usleep(5_000)
+                }
+                return false
+            }
+
+            var hasEntered: Bool { lock.withLock { entered } }
+            var didSeeCancellation: Bool { lock.withLock { sawCancellation } }
+        }
+
+        let analyzerProbe = CancelProbe()
+        let analyzer = StorageAnalyzer(
+            specs: [],
+            breakdownProvider: {
+                _ = analyzerProbe.markEnteredAndWaitForCancel()
+                return nil
+            },
+            fullDiskAccessProvider: { true },
+            observeAppActivation: false
+        )
+        analyzer.rescan()
+        try await waitUntil { analyzerProbe.hasEntered }
+        analyzer.cancelScan()
+        try await waitUntil(timeout: .seconds(1)) { analyzerProbe.didSeeCancellation }
+        #expect(analyzerProbe.didSeeCancellation)
+
+        let fm = FileManager.default
+        let emptyHome = fm.temporaryDirectory.appendingPathComponent("mactask-cancel-\(UUID().uuidString)")
+        try fm.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: emptyHome) }
+
+        final class CleanerProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var sawCancellation = false
+
+            func waitForCancel() {
+                lock.withLock { entered = true }
+                let deadline = ContinuousClock.now + .milliseconds(800)
+                while ContinuousClock.now < deadline {
+                    if Task.isCancelled {
+                        lock.withLock { sawCancellation = true }
+                        return
+                    }
+                    usleep(5_000)
+                }
+            }
+
+            var hasEntered: Bool { lock.withLock { entered } }
+            var didSeeCancellation: Bool { lock.withLock { sawCancellation } }
+        }
+
+        let cleanerProbe = CleanerProbe()
+        let cleaner = StorageCleaner(
+            home: emptyHome,
+            fullDiskAccessProvider: { false },
+            snapshotReader: {
+                cleanerProbe.waitForCancel()
+                return nil
+            }
+        )
+        cleaner.rescan()
+        try await waitUntil { cleanerProbe.hasEntered }
+        cleaner.cancel()
+        try await waitUntil(timeout: .seconds(1)) { cleanerProbe.didSeeCancellation }
+        #expect(cleanerProbe.didSeeCancellation)
     }
 }
