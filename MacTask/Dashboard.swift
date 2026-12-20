@@ -1246,9 +1246,7 @@ struct Dashboard: View {
         if !outcome.deletedPaths.isEmpty {
             let deletedSet = Set(outcome.deletedPaths)
             storage.applyDeletedPaths(deletedSet)
-            if let selectedPath = selectedStorageEntry?.path,
-                deletedSet.contains(selectedPath)
-            {
+            if DeletedPathMatcher(paths: outcome.deletedPaths).matches(selectedStorageEntry?.path) {
                 selectedStorageEntry = nil
             }
         }

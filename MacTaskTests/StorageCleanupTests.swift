@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Testing
@@ -440,5 +441,172 @@ struct StorageCleanupTests {
         cleaner.cancel()
         try await waitUntil(timeout: .seconds(1)) { cleanerProbe.didSeeCancellation }
         #expect(cleanerProbe.didSeeCancellation)
+    }
+
+    @MainActor @Test func deleteGuardHardeningTrashSymlinkAndCleanerStateGuards() async throws {
+        let fm = FileManager.default
+        let rawRoot = fm.temporaryDirectory.appendingPathComponent("mactask-issue7-\(UUID().uuidString)")
+        try fm.createDirectory(at: rawRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rawRoot) }
+
+        let fakeHome = rawRoot.appendingPathComponent("Home")
+        try fm.createDirectory(
+            at: fakeHome.appendingPathComponent(".Trash"), withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: fakeHome.appendingPathComponent("Library/Caches/com.demo.nested/sub"),
+            withIntermediateDirectories: true)
+
+        // 1. 系统配置/设备/根级 /private 目录、大小写变体与运行中应用子路径均必须被拦下。
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/etc/hosts", homePath: fakeHome.path).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(path: "/private/etc/hosts", homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/dev/null", homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/private/var", homePath: fakeHome.path).isAllowed)
+        #expect(!StorageDeleteGuard.validateDeletion(path: "/private/tmp", homePath: fakeHome.path).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: fakeHome.path + "/Library/Caches/CLOUDKIT/sub", homePath: fakeHome.path
+            ).isAllowed)
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: "/Applications/RunningDemo.app/Contents/MacOS/RunningDemo",
+                homePath: fakeHome.path,
+                runningAppPaths: ["/Applications/RunningDemo.app"]
+            ).isAllowed)
+
+        // 2. deleteSingle 在 homePath 含软链（/var -> /private/var）而目标为真实路径时，仍应识别为废纸篓内容走 removeItem。
+        let resolvedHome = fakeHome.resolvingSymlinksInPath()
+        let trashItem = resolvedHome.appendingPathComponent(".Trash/item.bin")
+        try Data(repeating: 0x11, count: 1024).write(to: trashItem)
+
+        final class ModeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var trashed: [String] = []
+            var removed: [String] = []
+            func recordTrash(_ path: String) { lock.withLock { trashed.append(path) } }
+            func recordRemove(_ path: String) { lock.withLock { removed.append(path) } }
+            func snapshot() -> (trashed: [String], removed: [String]) { lock.withLock { (trashed, removed) } }
+        }
+
+        let recorder = ModeRecorder()
+        let symlinkLink = rawRoot.appendingPathComponent("HomeLink")
+        try fm.createSymbolicLink(at: symlinkLink, withDestinationURL: resolvedHome)
+        let trashExec = StorageCleanupExecutor(
+            homePath: symlinkLink.path,
+            trashItem: { recorder.recordTrash($0.path) },
+            removeItem: { recorder.recordRemove($0.path) },
+            runningAppsProvider: { [] }
+        )
+        let trashSingleOutcome = trashExec.deleteSingle(
+            path: trashItem.path, name: "item.bin", size: 1024, mode: .moveToTrash)
+        #expect(trashSingleOutcome.deletedCount == 1)
+        let modeSnap = recorder.snapshot()
+        #expect(modeSnap.trashed.isEmpty)
+        #expect(modeSnap.removed == [trashItem.path])
+
+        // 3. StorageCleaner.deleteSingle 必须将 cleaning 置为 true 防止并发重入，并按路径归一化/父目录剪枝清理项。
+        let cacheLeaf = resolvedHome.appendingPathComponent("Library/Caches/com.demo.nested/sub/blob.bin")
+        try Data(repeating: 0x22, count: 4096).write(to: cacheLeaf)
+        let secondCache = resolvedHome.appendingPathComponent("Library/Caches/com.demo.other/b.bin")
+        try fm.createDirectory(at: secondCache.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x33, count: 4096).write(to: secondCache)
+
+        final class Gate: @unchecked Sendable {
+            private let enteredSem = DispatchSemaphore(value: 0)
+            private let releaseSem = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var callCount = 0
+
+            func enterAndWait() {
+                lock.withLock { callCount += 1 }
+                enteredSem.signal()
+                _ = releaseSem.wait(timeout: .now() + .seconds(2))
+            }
+            func waitUntilEntered() -> Bool {
+                enteredSem.wait(timeout: .now() + .seconds(2)) == .success
+            }
+            func release() { releaseSem.signal() }
+            var calls: Int { lock.withLock { callCount } }
+        }
+
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var flag: Bool {
+                get { lock.withLock { value } }
+                set { lock.withLock { value = newValue } }
+            }
+        }
+
+        let gate = Gate()
+        let slowExec = StorageCleanupExecutor(
+            homePath: resolvedHome.path,
+            trashItem: { _ in gate.enterAndWait() },
+            removeItem: { _ in gate.enterAndWait() },
+            runningAppsProvider: { [] }
+        )
+        let fdaFlag = FlagBox()
+        let center = NotificationCenter()
+        let cleaner = StorageCleaner(
+            home: resolvedHome,
+            fullDiskAccessProvider: { fdaFlag.flag },
+            executor: slowExec,
+            snapshotReader: { nil },
+            notificationCenter: center,
+            observeAppActivation: true
+        )
+        cleaner.rescan()
+        try await waitUntil { !cleaner.scanning && cleaner.lastScannedAt != nil }
+        #expect(cleaner.categories.first { $0.id == "user-caches" }?.accessDenied == true)
+
+        // 4. 授予完全磁盘访问权限并切回应用激活时，StorageCleaner 应自动重扫并解锁受保护分类。
+        fdaFlag.flag = true
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try await waitUntil {
+            !cleaner.scanning && cleaner.hasFullDiskAccess
+                && cleaner.categories.first { $0.id == "user-caches" }?.items.count == 2
+        }
+        let cacheItems = try #require(cleaner.categories.first { $0.id == "user-caches" }?.items)
+        #expect(cacheItems.count == 2)
+
+        // 5. 搜索过滤后点击分类全选/反选只应影响可见子集 onlyItemIDs，不得误勾选隐藏项。
+        let firstItem = try #require(cacheItems.first { $0.name == "com.demo.nested" })
+        let otherItem = try #require(cacheItems.first { $0.name == "com.demo.other" })
+        cleaner.deselectAll()
+        cleaner.toggleCategory(id: "user-caches", selected: true, onlyItemIDs: [firstItem.id])
+        let afterPartialToggle = try #require(cleaner.categories.first { $0.id == "user-caches" }?.items)
+        #expect(afterPartialToggle.first { $0.id == firstItem.id }?.selected == true)
+        #expect(afterPartialToggle.first { $0.id == otherItem.id }?.selected == false)
+
+        // 6. 删除父目录（使用软链路径），验证 cleaning 锁定与后代剪枝。
+        var finished = false
+        let symlinkParent = symlinkLink.appendingPathComponent("Library/Caches/com.demo.nested").path
+        cleaner.deleteSingle(
+            path: symlinkParent, name: "com.demo.nested", size: 4096, mode: .deletePermanently
+        ) { _ in
+            finished = true
+        }
+        #expect(cleaner.cleaning)
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        #expect(entered)
+        // 删除进行中时第二次 deleteSingle 应被拦截。
+        cleaner.deleteSingle(
+            path: symlinkParent, name: "com.demo.nested", size: 4096, mode: .deletePermanently)
+        gate.release()
+        try await waitUntil { finished && !cleaner.cleaning }
+        #expect(gate.calls == 1)
+        let remainingNames = cleaner.categories.first { $0.id == "user-caches" }?.items.map(\.name)
+        #expect(remainingNames == ["com.demo.other"])
+
+        // 7. 包含运行中 .app 的父目录也必须被拦下，且 DeletedPathMatcher 兼容父目录/软链匹配。
+        #expect(
+            !StorageDeleteGuard.validateDeletion(
+                path: "/Users/demo/Tools",
+                homePath: fakeHome.path,
+                runningAppPaths: ["/Users/demo/Tools/RunningDemo.app"]
+            ).isAllowed)
+        let matcher = DeletedPathMatcher(paths: [symlinkParent])
+        #expect(matcher.matches(cacheLeaf.path))
+        #expect(!matcher.matches(secondCache.path))
     }
 }

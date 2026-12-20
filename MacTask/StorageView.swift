@@ -427,7 +427,9 @@ struct StorageView: View {
                         if let outcome = cleaner.lastOutcome {
                             cleanupOutcomeBanner(outcome)
                         }
+                        let isFiltered = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ForEach(filteredCategories) { category in
+                            let visibleIDs = isFiltered ? Set(category.items.map(\.id)) : nil
                             CleanupCategoryCard(
                                 category: category,
                                 expanded: expandedCategories.contains(category.id),
@@ -440,7 +442,8 @@ struct StorageView: View {
                                     }
                                 },
                                 onToggleCategory: { selected in
-                                    cleaner.toggleCategory(id: category.id, selected: selected)
+                                    cleaner.toggleCategory(
+                                        id: category.id, selected: selected, onlyItemIDs: visibleIDs)
                                 },
                                 onToggleItem: { itemID in
                                     cleaner.toggleItem(categoryID: category.id, itemID: itemID)

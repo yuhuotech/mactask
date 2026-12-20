@@ -974,33 +974,13 @@ final class StorageAnalyzer {
     }
 
     func applyDeletedPaths(_ deletedPaths: Set<String>) {
-        guard !deletedPaths.isEmpty else { return }
-        var normalized = Set<String>()
-        for raw in deletedPaths {
-            let norm = StorageDeleteGuard.normalize(raw)
-            if !norm.isEmpty {
-                normalized.insert(norm)
-                let resolved = StorageDeleteGuard.normalize(
-                    URL(fileURLWithPath: norm).resolvingSymlinksInPath().path)
-                if !resolved.isEmpty { normalized.insert(resolved) }
-            }
-        }
-        func isAffected(_ path: String?) -> Bool {
-            guard let path else { return false }
-            let norm = StorageDeleteGuard.normalize(path)
-            let resolved = StorageDeleteGuard.normalize(
-                URL(fileURLWithPath: norm).resolvingSymlinksInPath().path)
-            for candidate in [norm, resolved] {
-                if normalized.contains(candidate) { return true }
-                if normalized.contains(where: { candidate.hasPrefix($0 + "/") }) { return true }
-            }
-            return false
-        }
+        let matcher = DeletedPathMatcher(paths: deletedPaths)
+        guard !matcher.isEmpty else { return }
 
-        largeFiles.removeAll { isAffected($0.path) }
+        largeFiles.removeAll { matcher.matches($0.path) }
         for index in breadcrumbs.indices {
             let old = breadcrumbs[index]
-            let filtered = old.items.filter { !isAffected($0.path) }
+            let filtered = old.items.filter { !matcher.matches($0.path) }
             if filtered.count != old.items.count {
                 breadcrumbs[index] = StorageBreadcrumb(
                     id: old.id, title: old.title, path: old.path, items: filtered)
@@ -1008,10 +988,10 @@ final class StorageAnalyzer {
         }
         for index in categories.indices {
             let cat = categories[index]
-            let removedChildren = cat.children.filter { isAffected($0.path) }
+            let removedChildren = cat.children.filter { matcher.matches($0.path) }
             if !removedChildren.isEmpty {
                 let removedSize = removedChildren.reduce(UInt64(0)) { $0 &+ $1.size }
-                let remaining = cat.children.filter { !isAffected($0.path) }
+                let remaining = cat.children.filter { !matcher.matches($0.path) }
                 categories[index] = StorageEntry(
                     id: cat.id,
                     name: cat.name,

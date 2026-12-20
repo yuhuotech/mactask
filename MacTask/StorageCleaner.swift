@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -28,6 +29,32 @@ enum DeletionEligibility: Equatable, Sendable {
     }
 }
 
+struct DeletedPathMatcher: Sendable {
+    private let roots: Set<String>
+
+    init(paths: some Sequence<String>) {
+        var set = Set<String>()
+        for raw in paths {
+            for variant in StorageDeleteGuard.canonicalVariants(of: raw) {
+                set.insert(variant.lowercased())
+            }
+        }
+        self.roots = set
+    }
+
+    var isEmpty: Bool { roots.isEmpty }
+
+    func matches(_ rawPath: String?) -> Bool {
+        guard let rawPath, !roots.isEmpty else { return false }
+        for variant in StorageDeleteGuard.canonicalVariants(of: rawPath) {
+            let key = variant.lowercased()
+            if roots.contains(key) { return true }
+            if roots.contains(where: { key.hasPrefix($0 + "/") }) { return true }
+        }
+        return false
+    }
+}
+
 enum StorageDeleteGuard {
     // 绝不允许删除的核心系统路径前缀。
     private static let protectedSystemPrefixes: [String] = [
@@ -35,9 +62,15 @@ enum StorageDeleteGuard {
         "/usr",
         "/bin",
         "/sbin",
+        "/etc",
+        "/private/etc",
+        "/dev",
     ]
+    private static let protectedSystemPrefixesLower: [String] = protectedSystemPrefixes.map {
+        $0.lowercased()
+    }
 
-    // 绝不允许删除的系统顶层目录本身。
+    // 绝不允许删除的系统顶层与关键容器目录本身。
     private static let protectedSystemRoots: Set<String> = [
         "/",
         "/Applications",
@@ -46,13 +79,22 @@ enum StorageDeleteGuard {
         "/Users",
         "/Volumes",
         "/private",
+        "/private/var",
+        "/private/tmp",
+        "/private/etc",
+        "/private/var/folders",
+        "/private/var/tmp",
         "/var",
+        "/var/folders",
+        "/var/tmp",
         "/etc",
         "/tmp",
         "/cores",
         "/dev",
         "/opt",
     ]
+    private static let protectedSystemRootsLower: Set<String> = Set(
+        protectedSystemRoots.map { $0.lowercased() })
 
     // 位于 ~/Library/Caches 下受保护的苹果系统同步与基础服务缓存，清理可能破坏 iCloud 或系统索引。
     static let protectedCacheNames: Set<String> = [
@@ -70,6 +112,44 @@ enum StorageDeleteGuard {
         "com.apple.accountsd",
         "com.apple.iCloudHelper",
     ]
+    private static let protectedCacheNamesLower: Set<String> = Set(
+        protectedCacheNames.map { $0.lowercased() })
+
+    static func isProtectedCacheName(_ name: String) -> Bool {
+        protectedCacheNamesLower.contains(name.lowercased())
+    }
+
+    static func canonicalVariants(of rawPath: String) -> [String] {
+        let normalized = normalize(rawPath)
+        guard !normalized.isEmpty else { return [] }
+        let resolved = normalize(URL(fileURLWithPath: normalized).resolvingSymlinksInPath().path)
+        if resolved.isEmpty || resolved == normalized {
+            return [normalized]
+        }
+        return [normalized, resolved]
+    }
+
+    static func enclosingAppBundlePaths(for path: String) -> [String] {
+        let normalized = normalize(path)
+        guard !normalized.isEmpty else { return [] }
+        var bundles: [String] = []
+        var current = ""
+        for component in normalized.split(separator: "/") {
+            current += "/\(component)"
+            if component.lowercased().hasSuffix(".app") {
+                bundles.append(current)
+            }
+        }
+        return bundles
+    }
+
+    static func isInsideTrash(path rawPath: String, homePath: String) -> Bool {
+        let trashRoots = canonicalVariants(of: homePath).map { ($0 + "/.Trash").lowercased() }
+        let candidates = canonicalVariants(of: rawPath).map { $0.lowercased() }
+        return candidates.contains { candidate in
+            trashRoots.contains { candidate.hasPrefix($0 + "/") }
+        }
+    }
 
     static func protectedHomeContainerPaths(homePath: String) -> Set<String> {
         let base = normalize(homePath)
@@ -147,53 +227,63 @@ enum StorageDeleteGuard {
         homePath: String = NSHomeDirectory(),
         runningAppPaths: Set<String>? = nil
     ) -> DeletionEligibility {
-        let normalized = normalize(rawPath)
-        guard !normalized.isEmpty else {
+        let variants = canonicalVariants(of: rawPath)
+        guard !variants.isEmpty else {
             return .blocked("路径为空，无法删除")
         }
 
-        let resolved = normalize(URL(fileURLWithPath: normalized).resolvingSymlinksInPath().path)
-        let resolvedHome = normalize(URL(fileURLWithPath: homePath).resolvingSymlinksInPath().path)
-        let protectedContainers = protectedHomeContainerPaths(homePath: homePath)
-            .union(protectedHomeContainerPaths(homePath: resolvedHome))
+        let homeVariants = canonicalVariants(of: homePath)
+        let protectedContainersLower = Set(
+            homeVariants.flatMap { protectedHomeContainerPaths(homePath: $0) }.map { $0.lowercased() })
+        let lowerVariants = variants.map { $0.lowercased() }
 
-        for candidate in [normalized, resolved] {
-            if protectedSystemRoots.contains(candidate) {
+        for candidate in lowerVariants {
+            if protectedSystemRootsLower.contains(candidate) {
                 return .blocked("系统根级目录受保护，不可删除")
             }
-            for prefix in protectedSystemPrefixes where candidate == prefix || candidate.hasPrefix(prefix + "/") {
+            for prefix in protectedSystemPrefixesLower
+            where candidate == prefix || candidate.hasPrefix(prefix + "/") {
                 return .blocked("macOS 系统保护路径，不可删除")
             }
-            if protectedContainers.contains(candidate) {
+            if protectedContainersLower.contains(candidate) {
                 return .blocked("核心容器目录本身不可删除，仅可清理其中的具体子项")
             }
         }
 
-        // 检查是否为受保护的苹果核心缓存目录。
-        let cachesRoot = normalize(homePath) + "/Library/Caches"
-        let resolvedCachesRoot = resolvedHome + "/Library/Caches"
-        for (candidate, root) in [(normalized, cachesRoot), (resolved, resolvedCachesRoot)] {
-            if candidate.hasPrefix(root + "/") {
+        // 检查是否为受保护的苹果核心缓存目录（兼容 APFS 大小写不敏感路径）。
+        let cachesRootsLower = homeVariants.map { ($0 + "/Library/Caches").lowercased() }
+        for candidate in lowerVariants {
+            for root in cachesRootsLower where candidate.hasPrefix(root + "/") {
                 let relative = String(candidate.dropFirst(root.count + 1))
                 let topName = relative.split(separator: "/").first.map(String.init) ?? ""
-                if protectedCacheNames.contains(topName) {
+                if protectedCacheNamesLower.contains(topName) {
                     return .blocked("该项属于系统核心同步缓存，已自动保护")
                 }
             }
         }
 
-        // 若目标为正在运行的 .app 应用包，阻止删除避免异常。
-        if normalized.hasSuffix(".app") || resolved.hasSuffix(".app") {
-            let activeApps: Set<String>
-            if let runningAppPaths {
-                activeApps = Set(runningAppPaths.map(normalize))
-            } else if FileManager.default.fileExists(atPath: normalized + "/Contents/Info.plist") {
-                activeApps = runningAppBundlePaths()
-            } else {
-                activeApps = []
-            }
-            if activeApps.contains(normalized) || activeApps.contains(resolved) {
-                return .blocked("应用正在运行中，请先退出后再删除")
+        // 若目标为正在运行的 .app 应用包、其内部子路径，或包含运行中应用的目录，阻止删除避免异常。
+        let enclosingBundles = variants.flatMap(enclosingAppBundlePaths(for:))
+        let activeAppsLower: Set<String>
+        if let runningAppPaths {
+            activeAppsLower = Set(
+                runningAppPaths.flatMap(canonicalVariants(of:)).map { $0.lowercased() })
+        } else if enclosingBundles.contains(where: {
+            FileManager.default.fileExists(atPath: $0 + "/Contents/Info.plist")
+        }) {
+            activeAppsLower = Set(
+                runningAppBundlePaths().flatMap(canonicalVariants(of:)).map { $0.lowercased() })
+        } else {
+            activeAppsLower = []
+        }
+
+        if !activeAppsLower.isEmpty {
+            for candidate in lowerVariants {
+                if activeAppsLower.contains(where: { app in
+                    candidate == app || candidate.hasPrefix(app + "/") || app.hasPrefix(candidate + "/")
+                }) {
+                    return .blocked("应用正在运行中，请先退出后再删除")
+                }
             }
         }
 
@@ -535,7 +625,7 @@ enum StorageCleanupEngine {
         }
         let cachesURL = home.appendingPathComponent("Library/Caches")
         // Homebrew / pip / pnpm / Yarn 归入开发包管理器分组，避免两处重复统计。
-        let delegatedNames: Set<String> = ["Homebrew", "pip", "pnpm", "Yarn"]
+        let delegatedNamesLower: Set<String> = ["homebrew", "pip", "pnpm", "yarn"]
         let scanned = try scanDirectChildren(
             in: cachesURL,
             homePath: home.path,
@@ -544,8 +634,8 @@ enum StorageCleanupEngine {
             note: "应用临时缓存，清理后自动重建",
             filter: { url in
                 let name = url.lastPathComponent
-                return !StorageDeleteGuard.protectedCacheNames.contains(name)
-                    && !delegatedNames.contains(name)
+                return !StorageDeleteGuard.isProtectedCacheName(name)
+                    && !delegatedNamesLower.contains(name.lowercased())
             },
             counter: &counter
         )
@@ -912,8 +1002,7 @@ struct StorageCleanupExecutor: Sendable {
         size: UInt64,
         mode: StorageDeleteMode
     ) -> StorageDeleteOutcome {
-        let trashPrefix = StorageDeleteGuard.normalize(homePath) + "/.Trash/"
-        let isTrashContent = StorageDeleteGuard.normalize(path).hasPrefix(trashPrefix)
+        let isTrashContent = StorageDeleteGuard.isInsideTrash(path: path, homePath: homePath)
         let item = CleanupItem(
             id: path,
             name: name,
@@ -947,10 +1036,15 @@ final class StorageCleaner {
     @ObservationIgnored private let fullDiskAccessProvider: @Sendable () -> Bool
     @ObservationIgnored private let executor: StorageCleanupExecutor
     @ObservationIgnored private let snapshotReader: @Sendable () -> LocalSnapshotSummary?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var cleanTask: Task<Void, Never>?
 
     deinit {
+        if let activeObserver {
+            notificationCenter.removeObserver(activeObserver)
+        }
         scanTask?.cancel()
     }
 
@@ -958,13 +1052,25 @@ final class StorageCleaner {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         fullDiskAccessProvider: @escaping @Sendable () -> Bool = { FullDiskAccess.probe() },
         executor: StorageCleanupExecutor = .live,
-        snapshotReader: @escaping @Sendable () -> LocalSnapshotSummary? = { LocalSnapshotSummary.readLive() }
+        snapshotReader: @escaping @Sendable () -> LocalSnapshotSummary? = { LocalSnapshotSummary.readLive() },
+        notificationCenter: NotificationCenter = .default,
+        observeAppActivation: Bool = true
     ) {
         self.home = home
         self.fullDiskAccessProvider = fullDiskAccessProvider
         self.executor = executor
         self.snapshotReader = snapshotReader
+        self.notificationCenter = notificationCenter
         self.hasFullDiskAccess = fullDiskAccessProvider()
+        if observeAppActivation {
+            activeObserver = notificationCenter.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshAuthorizationIfChanged()
+                }
+            }
+        }
     }
 
     var totalReclaimableBytes: UInt64 {
@@ -989,14 +1095,25 @@ final class StorageCleaner {
     }
 
     func ensureScanned() {
+        guard !cleaning else { return }
         let granted = fullDiskAccessProvider()
         if granted != hasFullDiskAccess {
             hasFullDiskAccess = granted
             rescan()
             return
         }
-        guard lastScannedAt == nil, !scanning, !cleaning else { return }
+        guard lastScannedAt == nil, !scanning else { return }
         rescan()
+    }
+
+    func refreshAuthorizationIfChanged() {
+        guard !cleaning else { return }
+        let latest = fullDiskAccessProvider()
+        guard latest != hasFullDiskAccess else { return }
+        hasFullDiskAccess = latest
+        if lastScannedAt != nil || scanning {
+            rescan()
+        }
     }
 
     func rescan() {
@@ -1040,9 +1157,12 @@ final class StorageCleaner {
         categories[catIdx].items[itemIdx].selected.toggle()
     }
 
-    func toggleCategory(id: String, selected: Bool) {
+    func toggleCategory(id: String, selected: Bool, onlyItemIDs: Set<String>? = nil) {
         guard !cleaning, let catIdx = categories.firstIndex(where: { $0.id == id }) else { return }
         for idx in categories[catIdx].items.indices {
+            if let onlyItemIDs, !onlyItemIDs.contains(categories[catIdx].items[idx].id) {
+                continue
+            }
             categories[catIdx].items[idx].selected = selected
         }
     }
@@ -1095,10 +1215,7 @@ final class StorageCleaner {
                 }
             }.value
             guard let self else { return }
-            let deletedSet = Set(outcome.deletedPaths)
-            for idx in self.categories.indices {
-                self.categories[idx].items.removeAll { deletedSet.contains($0.path) }
-            }
+            self.pruneDeletedPaths(outcome.deletedPaths)
             self.cleaning = false
             self.cleanProgress = 1
             self.cleaningItemName = nil
@@ -1115,20 +1232,31 @@ final class StorageCleaner {
         onComplete: ((StorageDeleteOutcome) -> Void)? = nil
     ) {
         guard !cleaning else { return }
+        scanTask?.cancel()
+        scanning = false
+        cleaning = true
+        cleanProgress = 0
+        cleaningItemName = name
         let executor = self.executor
-        Task { [weak self] in
+        cleanTask = Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) {
                 executor.deleteSingle(path: path, name: name, size: size, mode: mode)
             }.value
             guard let self else { return }
-            let deletedSet = Set(outcome.deletedPaths)
-            if !deletedSet.isEmpty {
-                for idx in self.categories.indices {
-                    self.categories[idx].items.removeAll { deletedSet.contains($0.path) }
-                }
-            }
+            self.pruneDeletedPaths(outcome.deletedPaths)
+            self.cleaning = false
+            self.cleanProgress = 1
+            self.cleaningItemName = nil
             self.lastOutcome = outcome
             onComplete?(outcome)
+        }
+    }
+
+    private func pruneDeletedPaths(_ deletedPaths: [String]) {
+        let matcher = DeletedPathMatcher(paths: deletedPaths)
+        guard !matcher.isEmpty else { return }
+        for idx in categories.indices {
+            categories[idx].items.removeAll { matcher.matches($0.path) }
         }
     }
 
