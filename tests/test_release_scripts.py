@@ -616,6 +616,85 @@ class CliEntrypointTests(unittest.TestCase):
                 with self.assertRaisesRegex(release_lib.ReleaseError, "Mismatch between ZIP and DMG"):
                     release_mod.verify_release_artifacts(repo, build_dir=build_dir)
 
+    def test_manifest_branch_env_validation_and_dmg_detach_retry(self) -> None:
+        manifest_cli = load_script_module("generate_manifest_branch", "generate-manifest.py")
+        release_mod = load_script_module("verify_release_detach", "verify-release.py")
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_fixture_repo(Path(td), version="0.2.0", build="1")
+            build_dir = repo / "build"
+            build_dir.mkdir()
+            zip_path = build_dir / "MacTask-universal-0.2.0.zip"
+            zip_path.write_bytes(b"zip-archive-bytes")
+            manifest_path = build_dir / "latest.json"
+
+            # 1. 分支触发（GITHUB_REF_TYPE=branch, GITHUB_REF_NAME=main）时不得把分支名 main 写入 tag/URL。
+            branch_env = {"GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "main"}
+            out = io.StringIO()
+            with mock.patch.dict(manifest_cli.os.environ, branch_env, clear=True), mock.patch("sys.stdout", out):
+                self.assertEqual(
+                    manifest_cli.main(["--root", str(repo), str(zip_path), str(manifest_path)]),
+                    0,
+                )
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest_data["tag"], "v0.2.0")
+            self.assertEqual(
+                manifest_data["archive"]["url"],
+                "https://github.com/yuhuotech/mactask/releases/download/v0.2.0/MacTask-universal-0.2.0.zip",
+            )
+
+            # 2. validate_latest_manifest 必须校验 tag、minimumSystemVersion 与 archive.url（拒绝路径穿越/参数/异域）。
+            meta = release_lib.load_release_metadata(repo)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "tag"):
+                release_lib.validate_latest_manifest(dict(manifest_data, tag="main"), meta, zip_path)
+            with self.assertRaisesRegex(release_lib.ReleaseError, "minimumSystemVersion"):
+                release_lib.validate_latest_manifest(
+                    dict(manifest_data, minimumSystemVersion="macOS14"), meta, zip_path
+                )
+            for bad_url in (
+                "http://github.com/yuhuotech/mactask/releases/download/v0.2.0/MacTask-universal-0.2.0.zip",
+                "https://evil.example/yuhuotech/mactask/releases/download/v0.2.0/MacTask-universal-0.2.0.zip",
+                "https://github.com/yuhuotech/mactask/releases/download/v0.2.0/../v0.2.0/MacTask-universal-0.2.0.zip",
+                "https://github.com/yuhuotech/mactask/releases/download/v0.2.0/MacTask-universal-0.2.0.zip?token=1",
+                "https://github.com/yuhuotech/mactask/releases/download/main/MacTask-universal-0.2.0.zip",
+            ):
+                bad_arch = dict(manifest_data["archive"], url=bad_url)
+                with self.assertRaisesRegex(release_lib.ReleaseError, "url"):
+                    release_lib.validate_latest_manifest(dict(manifest_data, archive=bad_arch), meta, zip_path)
+
+            # 3. DMG 卸载遇到临时 Resource busy（非零退出）时应重试，重试耗尽后使用 -force 兜底。
+            detach_calls: list[list[str]] = []
+
+            def flaky_detach(cmd, **kwargs):
+                detach_calls.append(list(cmd))
+                if cmd[:2] == ["hdiutil", "detach"]:
+                    return subprocess.CompletedProcess(cmd, 0 if len(detach_calls) >= 2 else 16)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.object(release_lib.time, "sleep", return_value=None),
+                mock.patch.object(release_mod.subprocess, "run", side_effect=flaky_detach),
+                mock.patch.object(release_lib.subprocess, "run", side_effect=flaky_detach),
+            ):
+                release_mod.detach_dmg(Path("/tmp/fake-mount"))
+            self.assertEqual(len(detach_calls), 2)
+            self.assertEqual(detach_calls[0], ["hdiutil", "detach", "/tmp/fake-mount"])
+
+            force_calls: list[list[str]] = []
+
+            def always_busy_unless_force(cmd, **kwargs):
+                force_calls.append(list(cmd))
+                if "-force" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0)
+                return subprocess.CompletedProcess(cmd, 16)
+
+            with (
+                mock.patch.object(release_lib.time, "sleep", return_value=None),
+                mock.patch.object(release_mod.subprocess, "run", side_effect=always_busy_unless_force),
+                mock.patch.object(release_lib.subprocess, "run", side_effect=always_busy_unless_force),
+            ):
+                release_mod.detach_dmg(Path("/tmp/fake-mount"))
+            self.assertEqual(force_calls[-1], ["hdiutil", "detach", "-force", "/tmp/fake-mount"])
+
 
 if __name__ == "__main__":
     unittest.main()

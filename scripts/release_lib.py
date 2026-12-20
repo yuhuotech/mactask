@@ -13,12 +13,14 @@ import subprocess
 import tempfile
 import time
 from typing import Callable, Mapping, Sequence
+from urllib.parse import unquote, urlsplit
 
 EXPECTED_BUNDLE_ID = "com.yuhuo.mactask"
 DEFAULT_TEAM_ID = "3BH46GJY6D"
 APP_NAME = "MacTask"
 DEFAULT_REPO = "yuhuotech/mactask"
 SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+MIN_OS_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?")
 BUILD_NUMBER_RE = re.compile(r"[1-9]\d*")
 SHA1_RE = re.compile(r"^[0-9A-Fa-f]{40}$")
 IDENTITY_LINE_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(?:\s+\(([^)]+)\))?\s*$')
@@ -60,6 +62,11 @@ def parse_pbxproj_app_settings(pbxproj_text: str) -> list[dict[str, str]]:
         if "MARKETING_VERSION" in settings or "CURRENT_PROJECT_VERSION" in settings:
             app_configs.append(settings)
     return app_configs
+
+
+def release_tag_pattern(version: str) -> str:
+    """Return regex matching v<version> with optional SemVer +build metadata."""
+    return re.escape(f"v{version}") + r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 
 
 def load_release_metadata(
@@ -109,8 +116,7 @@ def load_release_metadata(
         if env.get("GITHUB_REF_TYPE") != "tag":
             raise ReleaseError("Release packaging in CI requires a Git tag (GITHUB_REF_TYPE=tag)")
         ref_name = env.get("GITHUB_REF_NAME", "")
-        tag_pattern = re.escape(f"v{version}") + r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-        if not re.fullmatch(tag_pattern, ref_name):
+        if not re.fullmatch(release_tag_pattern(version), ref_name):
             raise ReleaseError(
                 f"Tag {ref_name!r} does not match Info.plist version v{version} (optional +build metadata allowed)"
             )
@@ -380,17 +386,19 @@ def retry_command(
     *,
     attempts: int = 4,
     base_delay: float = 5.0,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-    sleeper: Callable[[float], None] = time.sleep,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    sleeper: Callable[[float], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Retry flaky Apple verification commands with linear backoff."""
+    run = runner or subprocess.run
+    sleep = sleeper or time.sleep
     for attempt in range(1, attempts + 1):
-        result = runner(command)
+        result = run(command)
         if result.returncode == 0:
             return result
         if attempt == attempts:
             result.check_returncode()
-        sleeper(attempt * base_delay)
+        sleep(attempt * base_delay)
     raise ReleaseError(f"Command failed after {attempts} attempts: {command}")
 
 
@@ -415,10 +423,14 @@ def build_latest_manifest(
     meta = load_release_metadata(root)
     info = plistlib.loads((root / "scripts/Info.plist").read_bytes())
     min_os = str(info.get("LSMinimumSystemVersion", "14.0"))
+    if not MIN_OS_RE.fullmatch(min_os):
+        raise ReleaseError(f"Invalid LSMinimumSystemVersion in Info.plist: {min_os!r}")
     archive = archive_path.resolve()
     if not archive.is_file():
         raise ReleaseError(f"Missing release archive for manifest: {archive}")
     release_tag = tag or f"v{meta.version}"
+    if not re.fullmatch(release_tag_pattern(meta.version), release_tag):
+        raise ReleaseError(f"Manifest tag {release_tag!r} does not match version v{meta.version}")
     timestamp = (published_at or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "version": meta.version,
@@ -436,18 +448,50 @@ def build_latest_manifest(
     }
 
 
-def validate_latest_manifest(manifest: Mapping[str, object], meta: ReleaseMetadata, archive_path: Path) -> None:
+def validate_latest_manifest(
+    manifest: Mapping[str, object],
+    meta: ReleaseMetadata,
+    archive_path: Path,
+    *,
+    repo: str = DEFAULT_REPO,
+) -> None:
     """Verify latest.json matches release metadata and the built ZIP archive."""
     if manifest.get("version") != meta.version:
         raise ReleaseError(f"latest.json version mismatch: {manifest.get('version')!r} != {meta.version!r}")
     if manifest.get("build") != meta.build:
         raise ReleaseError(f"latest.json build mismatch: {manifest.get('build')!r} != {meta.build!r}")
+    tag = manifest.get("tag")
+    if not isinstance(tag, str) or not re.fullmatch(release_tag_pattern(meta.version), tag):
+        raise ReleaseError(f"latest.json invalid tag: {tag!r}")
+    min_os = manifest.get("minimumSystemVersion")
+    if not isinstance(min_os, str) or not MIN_OS_RE.fullmatch(min_os):
+        raise ReleaseError(f"latest.json invalid minimumSystemVersion: {min_os!r}")
     archive = manifest.get("archive")
     if not isinstance(archive, Mapping):
         raise ReleaseError("latest.json missing archive object")
     expected_name = f"{meta.release_name}.zip"
     if archive.get("name") != expected_name:
         raise ReleaseError(f"latest.json archive name mismatch: {archive.get('name')!r} != {expected_name!r}")
+    url = archive.get("url")
+    if not isinstance(url, str) or not url:
+        raise ReleaseError("latest.json missing archive url")
+    parsed = urlsplit(url)
+    raw_segments = parsed.path.split("/")
+    decoded_segments = unquote(parsed.path).split("/")
+    expected_path = f"/{repo}/releases/download/{tag}/{expected_name}"
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or any(seg in (".", "..") for seg in raw_segments)
+        or any(seg in (".", "..") for seg in decoded_segments)
+        or parsed.path != expected_path
+    ):
+        raise ReleaseError(f"latest.json invalid archive url: {url!r}")
     expected_sha = sha256_file(archive_path)
     if archive.get("sha256") != expected_sha:
         raise ReleaseError("latest.json sha256 does not match release ZIP")

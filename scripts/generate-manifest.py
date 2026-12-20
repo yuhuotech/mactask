@@ -17,8 +17,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("archive", type=Path, help="Path to notarized release ZIP")
     parser.add_argument("output", type=Path, help="Output path for latest.json")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO))
-    parser.add_argument("--tag", default=os.environ.get("GITHUB_REF_NAME") or None)
+    default_tag = (
+        os.environ.get("GITHUB_REF_NAME")
+        if os.environ.get("GITHUB_REF_TYPE") == "tag"
+        else None
+    )
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO)
+    parser.add_argument("--tag", default=default_tag or None)
     args = parser.parse_args(argv)
 
     try:

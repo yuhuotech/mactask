@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,12 +13,21 @@ import tempfile
 
 from release_lib import (
     APP_NAME,
+    DEFAULT_REPO,
     ReleaseError,
     load_release_metadata,
     retry_command,
     validate_latest_manifest,
     verify_bundle,
 )
+
+
+def detach_dmg(mount: Path) -> None:
+    """Detach a mounted DMG, retrying transient Spotlight Resource busy errors before forcing."""
+    try:
+        retry_command(["hdiutil", "detach", str(mount)], attempts=4, base_delay=2.0, runner=subprocess.run)
+    except subprocess.CalledProcessError:
+        subprocess.run(["hdiutil", "detach", "-force", str(mount)], check=True)
 
 
 def verify_app(app: Path) -> None:
@@ -38,7 +48,8 @@ def verify_release_artifacts(root: Path, build_dir: Path | None = None) -> None:
     if not manifest_path.is_file():
         raise ReleaseError(f"Missing update manifest: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    validate_latest_manifest(manifest, meta, build / f"{name}.zip")
+    repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
+    validate_latest_manifest(manifest, meta, build / f"{name}.zip", repo=repo)
 
     image = build / f"{name}.dmg"
     subprocess.run(["hdiutil", "verify", str(image)], check=True)
@@ -70,7 +81,7 @@ def verify_release_artifacts(root: Path, build_dir: Path | None = None) -> None:
                 if (dmg_app / relative).read_bytes() != (zip_app / relative).read_bytes():
                     raise ReleaseError(f"Mismatch between ZIP and DMG artifact: {relative}")
         finally:
-            subprocess.run(["hdiutil", "detach", str(mount)], check=True)
+            detach_dmg(mount)
 
 
 def main(argv: list[str] | None = None) -> int:

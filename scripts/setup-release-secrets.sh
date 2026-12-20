@@ -95,9 +95,9 @@ verify_keychain=""
 printf '\n[4/4] 同步 Variables 和 Secrets 到 GitHub (%s)...\n' "$repo"
 gh variable set APPLE_TEAM_ID --repo "$repo" --body "$team_id"
 gh variable set MACOS_SIGN_IDENTITY --repo "$repo" --body "$cert_name"
-gh secret set APPLE_ID --repo "$repo" --body "$apple_id"
-gh secret set APPLE_APP_SPECIFIC_PASSWORD --repo "$repo" --body "$apple_app_password"
-gh secret set MACOS_CERTIFICATE_PASSWORD --repo "$repo" --body "$p12_password"
+printf '%s' "$apple_id" | gh secret set APPLE_ID --repo "$repo"
+printf '%s' "$apple_app_password" | gh secret set APPLE_APP_SPECIFIC_PASSWORD --repo "$repo"
+printf '%s' "$p12_password" | gh secret set MACOS_CERTIFICATE_PASSWORD --repo "$repo"
 base64 < "$p12_path" | tr -d '\n' | gh secret set MACOS_CERTIFICATE_P12_BASE64 --repo "$repo"
 
 printf '\n全部配置完成！当前仓库配置状态：\n'
