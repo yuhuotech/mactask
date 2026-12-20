@@ -49,11 +49,13 @@ enum ProcessTerminationResult: Equatable, Sendable {
 struct ProcessTerminator: Sendable {
     typealias SignalSender = @Sendable (Int32, Int32) -> Int32
     typealias StartMicrosReader = @Sendable (Int32) -> Int64?
+    typealias ZombieChecker = @Sendable (Int32) -> Bool
     typealias AppTerminator = @MainActor @Sendable (Int32) -> Bool
 
     private let currentPID: Int32
     private let signalSender: SignalSender
     private let startMicrosReader: StartMicrosReader
+    private let zombieChecker: ZombieChecker
     private let appTerminator: AppTerminator
 
     init(
@@ -62,6 +64,7 @@ struct ProcessTerminator: Sendable {
             Darwin.kill(pid, sig) == 0 ? 0 : errno
         },
         startMicrosReader: @escaping StartMicrosReader = ProcessInspector.readStartMicros(pid:),
+        zombieChecker: @escaping ZombieChecker = ProcessInspector.isZombie(pid:),
         appTerminator: @escaping AppTerminator = { pid in
             guard let app = NSRunningApplication(processIdentifier: pid),
                 app.activationPolicy == .regular
@@ -72,6 +75,7 @@ struct ProcessTerminator: Sendable {
         self.currentPID = currentPID
         self.signalSender = signalSender
         self.startMicrosReader = startMicrosReader
+        self.zombieChecker = zombieChecker
         self.appTerminator = appTerminator
     }
 
@@ -86,6 +90,9 @@ struct ProcessTerminator: Sendable {
         }
         let code = signalSender(pid, 0)
         if code == 0 {
+            if zombieChecker(pid) {
+                return (false, "该进程已退出")
+            }
             return (true, nil)
         }
         switch code {
@@ -102,6 +109,7 @@ struct ProcessTerminator: Sendable {
         guard pid > 1 else { return false }
         let code = signalSender(pid, 0)
         guard code == 0 || code == EPERM else { return false }
+        if zombieChecker(pid) { return false }
         if let expectedStartMicros, let liveStart = startMicrosReader(pid), liveStart != expectedStartMicros {
             return false
         }
@@ -117,12 +125,15 @@ struct ProcessTerminator: Sendable {
             return .protectedProcess("不能在此结束 MacTask 自身，请按 ⌘Q 退出")
         }
 
-        // 先做存在性与权限校验，再核对启动时间戳避免 PID 复用误杀。
+        // 先做存在性与权限校验，再核对僵尸态与启动时间戳避免误判存活或 PID 复用误杀。
         let probeCode = signalSender(target.pid, 0)
         if probeCode == ESRCH { return .alreadyExited }
         if probeCode == EPERM { return .permissionDenied }
         if probeCode != 0 {
             return .failed(String(cString: strerror(probeCode)))
+        }
+        if zombieChecker(target.pid) {
+            return .alreadyExited
         }
 
         if let expected = target.expectedStartMicros,
@@ -327,6 +338,17 @@ enum ProcessInspector {
             == Int32(MemoryLayout<proc_bsdinfo>.size)
         guard ok, bsdInfo.pbi_start_tvsec > 0 else { return nil }
         return Int64(bsdInfo.pbi_start_tvsec) * 1_000_000 + Int64(bsdInfo.pbi_start_tvusec)
+    }
+
+    static func isZombie(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &kp, &size, nil, 0) == 0,
+            size >= MemoryLayout<kinfo_proc>.stride
+        else { return false }
+        return kp.kp_proc.p_stat == SZOMB
     }
 
     static func lookupUserName(uid: uid_t) -> String? {

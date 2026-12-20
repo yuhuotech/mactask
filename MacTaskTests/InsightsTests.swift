@@ -731,6 +731,39 @@ struct InsightsTests {
             #expect(!ProcessTerminator.live.isAlive(pid: pid, expectedStartMicros: detail.startMicros))
             #expect(ProcessTerminator.live.terminate(target, mode: mode) == .alreadyExited)
         }
+
+        // 真实僵尸进程（已退出但父进程尚未 waitpid）：kill(pid, 0) 仍返回 0，必须识别为已退出而非存活。
+        var zombiePID: pid_t = 0
+        var argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+        let spawnStatus = posix_spawn(&zombiePID, "/usr/bin/true", nil, nil, &argv, environ)
+        free(argv[0])
+        #expect(spawnStatus == 0 && zombiePID > 1)
+        if spawnStatus == 0 && zombiePID > 1 {
+            defer {
+                var wstatus: Int32 = 0
+                _ = waitpid(zombiePID, &wstatus, 0)
+            }
+            // 等待子进程执行完毕进入僵尸态（SZOMB）。
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline {
+                var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, zombiePID]
+                var kp = kinfo_proc()
+                var size = MemoryLayout<kinfo_proc>.stride
+                if sysctl(&mib, 4, &kp, &size, nil, 0) == 0, size >= MemoryLayout<kinfo_proc>.stride,
+                    kp.kp_proc.p_stat == SZOMB
+                {
+                    break
+                }
+                usleep(10_000)
+            }
+            #expect(!ProcessTerminator.live.isAlive(pid: zombiePID, expectedStartMicros: nil))
+            #expect(!ProcessTerminator.live.eligibility(pid: zombiePID).allowed)
+            #expect(
+                ProcessTerminator.live.terminate(
+                    ProcessTerminationTarget(pid: zombiePID, name: "true", expectedStartMicros: nil),
+                    mode: .force
+                ) == .alreadyExited)
+        }
     }
 
     @MainActor @Test func memoryReclaimEngineGuardsLifecycleAndLiveBackendSmoke() async throws {
