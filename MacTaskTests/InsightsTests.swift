@@ -215,6 +215,8 @@ struct InsightsTests {
         #expect(dotted == NettopEntry(pid: 883, rawName: "io.tailscale.ip", bytesIn: 1024, bytesOut: 2048))
         let utf8 = try #require(NettopParser.parseDataLine("企业微信 He.1766,500,600,"))
         #expect(utf8 == NettopEntry(pid: 1766, rawName: "企业微信 He", bytesIn: 500, bytesOut: 600))
+        let commaName = try #require(NettopParser.parseDataLine("Foo, Bar.42,100,200,"))
+        #expect(commaName == NettopEntry(pid: 42, rawName: "Foo, Bar", bytesIn: 100, bytesOut: 200))
         #expect(NettopParser.parseDataLine("") == nil)
         #expect(NettopParser.parseDataLine(",bytes_in,bytes_out,") == nil)
         #expect(NettopParser.parseDataLine("no-dot,10,20,") == nil)
@@ -293,11 +295,12 @@ struct InsightsTests {
             private let lock = NSLock()
             var requestedScopes: [NetworkScope] = []
             var shouldFail = false
+            var keepOpen = false
 
             func streamLines(scope: NetworkScope) -> AsyncThrowingStream<String, Error> {
-                let fail = lock.withLock {
+                let (fail, stayOpen) = lock.withLock {
                     requestedScopes.append(scope)
-                    return shouldFail
+                    return (shouldFail, keepOpen)
                 }
                 return AsyncThrowingStream { continuation in
                     if fail {
@@ -311,7 +314,9 @@ struct InsightsTests {
                     continuation.yield(",bytes_in,bytes_out,")
                     continuation.yield("AppA.10,4096,2048,")
                     continuation.yield("AppB.20,16384,0,")
-                    continuation.finish()
+                    if !stayOpen {
+                        continuation.finish()
+                    }
                 }
             }
         }
@@ -344,18 +349,76 @@ struct InsightsTests {
         #expect(sorted[1].name == "Full App A")
         #expect(sorted[0].downloadRate == 8_192)
         #expect(netMonitor.filtered(query: "Full App").count == 1)
+        // Mock stream finished cleanly after yielding 2 frames: running must return to false so restart/start works.
+        try await waitUntil { !netMonitor.running }
+        #expect(!netMonitor.running)
+        #expect(!netMonitor.warmingUp)
 
-        // App termination notification stops streaming immediately.
+        // PID reuse with a different start timestamp must reset session totals instead of carrying over old traffic,
+        // and exited PIDs absent from both entries and knownProcesses must be pruned.
+        var reuseProcessor = NettopFrameProcessor()
+        let oldPID = ProcessID(pid: 77, start: 100)
+        let newPID = ProcessID(pid: 77, start: 200)
+        _ = reuseProcessor.consumeFrame(
+            [NettopEntry(pid: 77, rawName: "Old", bytesIn: 500, bytesOut: 500)],
+            uptime: 10,
+            knownProcesses: [77: (oldPID, "Old")],
+            nameResolver: { _, fb in fb }
+        )
+        let f2 = reuseProcessor.consumeFrame(
+            [NettopEntry(pid: 77, rawName: "Old", bytesIn: 4_000, bytesOut: 1_000)],
+            uptime: 12,
+            knownProcesses: [77: (oldPID, "Old")],
+            nameResolver: { _, fb in fb }
+        )
+        #expect(f2.first?.sessionTotal == 5_000)
+        let f3 = reuseProcessor.consumeFrame(
+            [NettopEntry(pid: 77, rawName: "New", bytesIn: 200, bytesOut: 100)],
+            uptime: 14,
+            knownProcesses: [77: (newPID, "New")],
+            nameResolver: { _, fb in fb }
+        )
+        #expect(f3.first?.sessionTotal == 300)
+        #expect(reuseProcessor.trackedSessionCount == 1)
+        _ = reuseProcessor.consumeFrame([], uptime: 16, knownProcesses: [:], nameResolver: { _, fb in fb })
+        #expect(reuseProcessor.trackedSessionCount == 0)
+
+        // Launch failure and non-zero exit in LiveNettopLineStreamFactory must fail cleanly without crashing libdispatch.
+        let brokenFactory = LiveNettopLineStreamFactory(scriptPath: "/nonexistent/mactask-missing-script")
+        var launchFailedCleanly = false
+        do {
+            for try await _ in brokenFactory.streamLines(scope: .external) {}
+        } catch {
+            launchFailedCleanly = true
+        }
+        #expect(launchFailedCleanly)
+
+        let exitFailFactory = LiveNettopLineStreamFactory(scriptPath: "/usr/bin/false")
+        var exitFailedCleanly = false
+        do {
+            for try await _ in exitFailFactory.streamLines(scope: .external) {}
+        } catch {
+            exitFailedCleanly = true
+        }
+        #expect(exitFailedCleanly)
+
+        // Active long-lived stream responds to termination notification and live scope switching.
+        factory.keepOpen = true
+        netMonitor.start()
+        try await waitUntil { !netMonitor.warmingUp && netMonitor.running }
+        #expect(netMonitor.running)
         termCenter.post(name: NSApplication.willTerminateNotification, object: nil)
         try await waitUntil { !netMonitor.running }
         #expect(!netMonitor.running)
-        netMonitor.start()
-        try await waitUntil { !netMonitor.warmingUp }
 
-        // Switching scope restarts stream with new scope.
+        netMonitor.start()
+        try await waitUntil { !netMonitor.warmingUp && netMonitor.running }
         netMonitor.scope = .all
-        try await waitUntil { factory.requestedScopes == [.external, .external, .all] && !netMonitor.warmingUp }
-        #expect(factory.requestedScopes == [.external, .external, .all])
+        try await waitUntil {
+            factory.requestedScopes == [.external, .external, .external, .all] && !netMonitor.warmingUp
+        }
+        #expect(factory.requestedScopes == [.external, .external, .external, .all])
+        netMonitor.stop()
 
         // Error path surfaces explicit error message.
         factory.shouldFail = true

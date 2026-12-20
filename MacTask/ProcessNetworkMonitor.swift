@@ -98,17 +98,24 @@ enum NettopParser {
     }
 
     static func parseDataLine(_ line: String) -> NettopEntry? {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isHeaderLine(trimmed) else { return nil }
-        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
-        guard parts.count >= 3 else { return nil }
+        if trimmed.hasSuffix(",") {
+            trimmed.removeLast()
+        }
+        // 从右向左拆出最后两列 bytes_in,bytes_out，兼容进程名自身包含逗号的场景。
+        guard let lastComma = trimmed.lastIndex(of: ",") else { return nil }
+        let outSlice = trimmed[trimmed.index(after: lastComma)...]
+        let beforeOut = trimmed[..<lastComma]
+        guard let prevComma = beforeOut.lastIndex(of: ",") else { return nil }
+        let inSlice = beforeOut[beforeOut.index(after: prevComma)...]
+        let processToken = String(beforeOut[..<prevComma])
 
-        let processToken = String(parts[0])
         guard let dot = processToken.lastIndex(of: ".") else { return nil }
         let rawName = String(processToken[..<dot]).trimmingCharacters(in: .whitespaces)
         let pidString = String(processToken[processToken.index(after: dot)...])
         guard !rawName.isEmpty, let pid = Int32(pidString), pid > 0 else { return nil }
-        guard let bytesIn = UInt64(parts[1]), let bytesOut = UInt64(parts[2]) else { return nil }
+        guard let bytesIn = UInt64(inSlice), let bytesOut = UInt64(outSlice) else { return nil }
         return NettopEntry(pid: pid, rawName: rawName, bytesIn: bytesIn, bytesOut: bytesOut)
     }
 
@@ -124,9 +131,17 @@ enum NettopParser {
 }
 
 struct NettopFrameProcessor: Sendable {
+    private struct SessionTotal: Sendable {
+        var start: Int64?
+        var download: UInt64
+        var upload: UInt64
+    }
+
     private(set) var frameCount = 0
     private var lastFrameUptime: TimeInterval?
-    private var sessionTotals: [Int32: (download: UInt64, upload: UInt64)] = [:]
+    private var sessionTotals: [Int32: SessionTotal] = [:]
+
+    var trackedSessionCount: Int { sessionTotals.count }
 
     mutating func reset() {
         frameCount = 0
@@ -151,18 +166,26 @@ struct NettopFrameProcessor: Sendable {
         }
         lastFrameUptime = uptime
 
+        var seenPIDs = Set<Int32>(minimumCapacity: entries.count)
         var rows: [ProcessNetworkRow] = []
         rows.reserveCapacity(entries.count)
         for entry in entries {
+            seenPIDs.insert(entry.pid)
             let deltaIn: UInt64 = isBaseline ? 0 : entry.bytesIn
             let deltaOut: UInt64 = isBaseline ? 0 : entry.bytesOut
 
-            var totals = sessionTotals[entry.pid] ?? (0, 0)
+            let known = knownProcesses[entry.pid]
+            var totals = sessionTotals[entry.pid] ?? SessionTotal(start: known?.id.start, download: 0, upload: 0)
+            if let prevStart = totals.start, let curStart = known?.id.start, prevStart != curStart {
+                // PID 已被新进程复用，重置本次会话累计流量防止沿用旧进程统计。
+                totals = SessionTotal(start: curStart, download: 0, upload: 0)
+            } else if totals.start == nil, let curStart = known?.id.start {
+                totals.start = curStart
+            }
             totals.download &+= deltaIn
             totals.upload &+= deltaOut
             sessionTotals[entry.pid] = totals
 
-            let known = knownProcesses[entry.pid]
             let displayName = known?.name ?? nameResolver(entry.pid, entry.rawName)
             rows.append(
                 ProcessNetworkRow(
@@ -175,6 +198,10 @@ struct NettopFrameProcessor: Sendable {
                     sessionUpload: totals.upload
                 )
             )
+        }
+        // 清理已退出进程的会话累计条目，避免长时间驻留无界增长。
+        sessionTotals = sessionTotals.filter { pid, _ in
+            seenPIDs.contains(pid) || knownProcesses[pid] != nil
         }
         return rows
     }
@@ -212,14 +239,68 @@ private final class LineBuffer: @unchecked Sendable {
 }
 
 struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
+    private final class StreamLifecycle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var eofReached = false
+        private var terminated = false
+        private var exitError: Error?
+        private var finished = false
+
+        func markCancelled() {
+            lock.withLock {
+                cancelled = true
+                finished = true
+            }
+        }
+
+        // 返回是否应立刻结束流，以及需要抛出的错误（若有）。
+        func markEOF() -> (shouldFinish: Bool, error: Error?) {
+            lock.withLock {
+                eofReached = true
+                guard terminated, !finished else { return (false, nil) }
+                finished = true
+                return (true, exitError)
+            }
+        }
+
+        func markTerminated(error: Error?) -> (shouldFinish: Bool, error: Error?) {
+            lock.withLock {
+                terminated = true
+                if !cancelled {
+                    exitError = error
+                }
+                guard !finished else { return (false, nil) }
+                if let activeError = exitError {
+                    finished = true
+                    return (true, activeError)
+                }
+                if eofReached {
+                    finished = true
+                    return (true, nil)
+                }
+                return (false, nil)
+            }
+        }
+    }
+
+    private let scriptPath: String
+    private let nettopPath: String
+
+    init(scriptPath: String = "/usr/bin/script", nettopPath: String = "/usr/bin/nettop") {
+        self.scriptPath = scriptPath
+        self.nettopPath = nettopPath
+    }
+
     func streamLines(scope: NetworkScope) -> AsyncThrowingStream<String, Error> {
-        let arguments = ["-q", "/dev/null", "/usr/bin/nettop"] + scope.nettopArguments
+        let arguments = ["-q", "/dev/null", nettopPath] + scope.nettopArguments
+        let scriptPath = self.scriptPath
         return AsyncThrowingStream { continuation in
             // 通过 macOS 内置 /usr/bin/script 为 nettop 分配带控制终端的 PTY：
             // 1) 让 nettop 保持行缓冲（首帧 ~20ms，无需等待块缓冲）；
             // 2) 当本应用正常退出、关闭 Pipe 甚至意外崩溃/被强杀时，script 立即关闭 PTY 主端，内核自动 SIGHUP 终止 nettop，杜绝孤儿进程飙 CPU。
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+            process.executableURL = URL(fileURLWithPath: scriptPath)
             process.arguments = arguments
 
             let stdinPipe = Pipe()
@@ -227,6 +308,21 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
             process.standardInput = stdinPipe
             process.standardOutput = stdoutPipe
             process.standardError = FileHandle.nullDevice
+
+            do {
+                try process.run()
+            } catch {
+                try? stdinPipe.fileHandleForReading.close()
+                try? stdinPipe.fileHandleForWriting.close()
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stdoutPipe.fileHandleForWriting.close()
+                continuation.finish(throwing: error)
+                return
+            }
+
+            // 子进程已继承读/写端，父进程仅保留 stdout 读端与 stdin 写端（保持写端存活直至停止）。
+            try? stdinPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
 
             let readHandle = stdoutPipe.fileHandleForReading
             let writeHandle = stdinPipe.fileHandleForWriting
@@ -236,7 +332,9 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
                 _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
             }
 
+            let lifecycle = StreamLifecycle()
             let buffer = LineBuffer()
+            // 仅在 process.run() 成功后创建并立即 resume DispatchSource，杜绝挂起态取消释放导致 libdispatch 断言崩溃。
             let source = DispatchSource.makeReadSource(
                 fileDescriptor: fd,
                 queue: DispatchQueue.global(qos: .utility)
@@ -260,7 +358,14 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
                         continuation.yield(trailing)
                     }
                     source.cancel()
-                    continuation.finish()
+                    let outcome = lifecycle.markEOF()
+                    if outcome.shouldFinish {
+                        if let error = outcome.error {
+                            continuation.finish(throwing: error)
+                        } else {
+                            continuation.finish()
+                        }
+                    }
                     return
                 }
             }
@@ -269,19 +374,35 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
             }
 
             process.terminationHandler = { proc in
-                if proc.terminationStatus != 0 && proc.terminationReason == .exit {
-                    source.cancel()
-                    continuation.finish(
-                        throwing: NSError(
-                            domain: "MacTask.Nettop",
-                            code: Int(proc.terminationStatus),
-                            userInfo: [NSLocalizedDescriptionKey: "nettop 退出（状态码 \(proc.terminationStatus)）"]
-                        )
+                let failedExit = proc.terminationReason == .exit && proc.terminationStatus != 0
+                let crashedBySignal = proc.terminationReason == .uncaughtSignal
+                let exitError: Error?
+                if failedExit || crashedBySignal {
+                    let detail =
+                        crashedBySignal
+                        ? "nettop 异常终止（信号 \(proc.terminationStatus)）"
+                        : "nettop 退出（状态码 \(proc.terminationStatus)）"
+                    exitError = NSError(
+                        domain: "MacTask.Nettop",
+                        code: Int(proc.terminationStatus),
+                        userInfo: [NSLocalizedDescriptionKey: detail]
                     )
+                } else {
+                    exitError = nil
+                }
+                let outcome = lifecycle.markTerminated(error: exitError)
+                if outcome.shouldFinish {
+                    source.cancel()
+                    if let error = outcome.error {
+                        continuation.finish(throwing: error)
+                    } else {
+                        continuation.finish()
+                    }
                 }
             }
 
             continuation.onTermination = { _ in
+                lifecycle.markCancelled()
                 try? writeHandle.close()
                 if process.isRunning {
                     process.terminate()
@@ -289,17 +410,7 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
                 source.cancel()
             }
 
-            do {
-                try process.run()
-                // 子进程已继承读/写端，父进程仅保留 stdout 读端与 stdin 写端（保持写端存活直至停止）。
-                try? stdinPipe.fileHandleForReading.close()
-                try? stdoutPipe.fileHandleForWriting.close()
-                source.resume()
-            } catch {
-                try? writeHandle.close()
-                source.cancel()
-                continuation.finish(throwing: error)
-            }
+            source.resume()
         }
     }
 }
@@ -405,6 +516,8 @@ final class ProcessNetworkMonitor {
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.flushPendingFrame()
+                self.running = false
+                self.warmingUp = false
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.running = false
