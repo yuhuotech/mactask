@@ -10,11 +10,20 @@ struct AppVersion: Comparable, Equatable, Sendable, CustomStringConvertible {
 
     var description: String { "\(major).\(minor).\(patch)" }
 
-    init?(string: String) {
+    init?(string: String, allowTwoPart: Bool = false) {
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = trimmed.hasPrefix("v") || trimmed.hasPrefix("V") ? String(trimmed.dropFirst()) : trimmed
         let core = normalized.split(separator: "+", maxSplits: 1).first.map(String.init) ?? normalized
         let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        if allowTwoPart, parts.count == 2,
+            let major = Int(parts[0]), major >= 0,
+            let minor = Int(parts[1]), minor >= 0
+        {
+            self.major = major
+            self.minor = minor
+            self.patch = 0
+            return
+        }
         guard parts.count == 3,
             let major = Int(parts[0]), major >= 0,
             let minor = Int(parts[1]), minor >= 0,
@@ -23,6 +32,12 @@ struct AppVersion: Comparable, Equatable, Sendable, CustomStringConvertible {
         self.major = major
         self.minor = minor
         self.patch = patch
+    }
+
+    init(operatingSystemVersion: OperatingSystemVersion) {
+        self.major = operatingSystemVersion.majorVersion
+        self.minor = operatingSystemVersion.minorVersion
+        self.patch = operatingSystemVersion.patchVersion
     }
 
     init(major: Int, minor: Int, patch: Int) {
@@ -95,16 +110,46 @@ struct ReleaseManifest: Codable, Equatable, Sendable {
 
     static let maxArchiveBytes: Int64 = 500 * 1024 * 1024
 
-    func validated(expectedRepo: String = "yuhuotech/mactask") throws -> (AppVersion, URL, String) {
+    func validated(
+        expectedRepo: String = "yuhuotech/mactask",
+        currentOSVersion: AppVersion = AppVersion(
+            operatingSystemVersion: ProcessInfo.processInfo.operatingSystemVersion)
+    ) throws -> (AppVersion, URL, String) {
         guard let parsedVersion = AppVersion(string: version) else {
             throw UpdateError.invalidManifest("版本号格式无效：\(version)")
         }
-        let expectedPrefix = "https://github.com/\(expectedRepo)/releases/download/"
-        guard archive.url.hasPrefix(expectedPrefix),
-            let downloadURL = URL(string: archive.url),
-            downloadURL.scheme == "https",
-            downloadURL.host == "github.com",
-            archive.name.hasSuffix(".zip")
+        guard let requiredOS = AppVersion(string: minimumSystemVersion, allowTwoPart: true) else {
+            throw UpdateError.invalidManifest("最低系统版本格式无效：\(minimumSystemVersion)")
+        }
+        guard currentOSVersion >= requiredOS else {
+            throw UpdateError.unsupportedSystemVersion(minimumSystemVersion)
+        }
+        let expectedPathPrefix = "/\(expectedRepo)/releases/download/"
+        guard !archive.name.isEmpty,
+            !archive.name.contains("/"),
+            !archive.name.contains("\\"),
+            archive.name.hasSuffix(".zip"),
+            let components = URLComponents(string: archive.url),
+            components.scheme == "https",
+            components.host == "github.com",
+            components.user == nil,
+            components.password == nil,
+            components.port == nil,
+            components.query == nil,
+            components.fragment == nil,
+            let downloadURL = components.url
+        else {
+            throw UpdateError.invalidManifest("更新包地址不受信任")
+        }
+        let rawSegments = components.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: true)
+        let hasTraversal = rawSegments.contains { segment in
+            let decoded = segment.removingPercentEncoding ?? String(segment)
+            return decoded == "." || decoded == ".." || decoded.contains("/") || decoded.contains("\\")
+        }
+        let standardizedPath = downloadURL.standardized.path
+        guard !hasTraversal,
+            standardizedPath.hasPrefix(expectedPathPrefix),
+            downloadURL.lastPathComponent == archive.name
         else {
             throw UpdateError.invalidManifest("更新包地址不受信任")
         }
@@ -121,6 +166,7 @@ struct ReleaseManifest: Codable, Equatable, Sendable {
 
 enum UpdateError: LocalizedError, Equatable, Sendable {
     case invalidManifest(String)
+    case unsupportedSystemVersion(String)
     case allSourcesFailed(String)
     case checksumMismatch
     case invalidBundle(String)
@@ -131,6 +177,7 @@ enum UpdateError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .invalidManifest(let detail): return "更新清单无效（\(detail)）"
+        case .unsupportedSystemVersion(let required): return "新版本需要 macOS \(required) 或更高版本"
         case .allSourcesFailed(let detail): return "无法连接更新源（\(detail)）"
         case .checksumMismatch: return "更新包 SHA-256 校验失败，已拒绝安装"
         case .invalidBundle(let detail): return "更新包结构无效（\(detail)）"
@@ -149,19 +196,42 @@ protocol UpdateTransport: Sendable {
 }
 
 struct URLSessionUpdateTransport: UpdateTransport {
-    private let session: URLSession
+    static let defaultMaxManifestBytes = 1_048_576
 
-    init(session: URLSession = .shared) {
+    private let session: URLSession
+    private let maxManifestBytes: Int
+    private let maxArchiveBytes: Int64
+
+    init(
+        session: URLSession = .shared,
+        maxManifestBytes: Int = defaultMaxManifestBytes,
+        maxArchiveBytes: Int64 = ReleaseManifest.maxArchiveBytes
+    ) {
         self.session = session
+        self.maxManifestBytes = maxManifestBytes
+        self.maxArchiveBytes = maxArchiveBytes
     }
 
     func fetchData(from url: URL, timeout: TimeInterval) async throws -> Data {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.setValue("MacTask-Updater", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+        }
+        if http.expectedContentLength > Int64(maxManifestBytes) {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        }
+        for try await byte in bytes {
+            if data.count >= maxManifestBytes {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            data.append(byte)
         }
         return data
     }
@@ -176,6 +246,10 @@ struct URLSessionUpdateTransport: UpdateTransport {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
         }
+        let expectedLength = http.expectedContentLength
+        if expectedLength > maxArchiveBytes {
+            throw URLError(.dataLengthExceedsMaximum)
+        }
 
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("MacTask-Download-\(UUID().uuidString).zip")
@@ -187,17 +261,19 @@ struct URLSessionUpdateTransport: UpdateTransport {
             if !succeeded { try? FileManager.default.removeItem(at: destination) }
         }
 
-        let expectedLength = http.expectedContentLength
         var received: Int64 = 0
         var lastReported = -1.0
         var chunk = [UInt8]()
         chunk.reserveCapacity(65536)
 
         for try await byte in bytes {
+            received += 1
+            if received > maxArchiveBytes {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
             chunk.append(byte)
             if chunk.count >= 65536 {
                 try handle.write(contentsOf: chunk)
-                received += Int64(chunk.count)
                 chunk.removeAll(keepingCapacity: true)
                 if expectedLength > 0 {
                     let progress = min(1, Double(received) / Double(expectedLength))
@@ -210,7 +286,6 @@ struct URLSessionUpdateTransport: UpdateTransport {
         }
         if !chunk.isEmpty {
             try handle.write(contentsOf: chunk)
-            received += Int64(chunk.count)
         }
         onProgress(1.0)
         succeeded = true
@@ -291,12 +366,16 @@ enum UpdateInstaller {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         process.arguments = ["-x", "-k", zipURL.path, stagingDir.path]
         let stderrPipe = Pipe()
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = stderrPipe
         try process.run()
+        // 先排空 stderr 管道再等待子进程退出，避免输出超过 64 KB 缓冲区引发管道死锁。
+        try? stderrPipe.fileHandleForWriting.close()
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             let errText =
-                String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                String(data: stderrData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw UpdateError.invalidBundle("解压更新包失败：\(errText)")
         }
@@ -404,7 +483,11 @@ final class Updater {
     private let launchInstaller: @Sendable (Int32, URL, URL, URL) throws -> Void
     private let terminateApp: @MainActor () -> Void
     private var preferredSourceID: String?
-    private var backgroundTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var backgroundTask: Task<Void, Never>?
+
+    deinit {
+        backgroundTask?.cancel()
+    }
 
     init(
         currentVersion: AppVersion = Updater.bundleVersion(),
@@ -433,10 +516,13 @@ final class Updater {
     func startBackgroundChecks() {
         guard backgroundTask == nil else { return }
         backgroundTask = Task { [weak self] in
-            // 启动后静默延迟 8 秒再检查，避免影响冷启动；之后每 24 小时检查一次。
+            // 启动后静默延迟 8 秒再检查，避免影响冷启动；之后每 24 小时检查一次，休眠期间不强持有 self。
             try? await Task.sleep(for: .seconds(8), tolerance: .seconds(2))
-            while !Task.isCancelled, let self {
-                await self.checkForUpdates(userInitiated: false)
+            while !Task.isCancelled {
+                do {
+                    guard let self else { return }
+                    await self.checkForUpdates(userInitiated: false)
+                }
                 try? await Task.sleep(for: .seconds(24 * 60 * 60), tolerance: .seconds(300))
             }
         }
@@ -458,6 +544,11 @@ final class Updater {
                     state = .available(manifest, sourceName: source.displayName)
                 } else if userInitiated {
                     state = .upToDate(currentVersion.description)
+                }
+                return
+            } catch UpdateError.unsupportedSystemVersion(let required) {
+                if userInitiated {
+                    state = .failed(UpdateError.unsupportedSystemVersion(required).localizedDescription)
                 }
                 return
             } catch {
@@ -514,11 +605,20 @@ final class Updater {
                 {
                     [weak self] progress in
                     Task { @MainActor [weak self] in
-                        guard let self, case .downloading = self.state else { return }
+                        guard let self,
+                            case .downloading(_, _, let activeSource) = self.state,
+                            activeSource == source.displayName
+                        else { return }
                         self.state = .downloading(manifest, progress: progress, sourceName: source.displayName)
                     }
                 }
                 state = .verifying(manifest)
+                let actualSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                guard actualSize == manifest.archive.size else {
+                    try? FileManager.default.removeItem(at: fileURL)
+                    lastError = UpdateError.checksumMismatch
+                    continue
+                }
                 let actualSHA256 = try await Task.detached(priority: .userInitiated) {
                     try UpdateVerifier.sha256Hex(of: fileURL)
                 }.value

@@ -170,6 +170,54 @@ struct UpdaterTests {
                 size: ReleaseManifest.maxArchiveBytes + 1),
             releaseURL: nil, publishedAt: nil)
         #expect(throws: UpdateError.self) { try hugeSize.validated() }
+
+        let traversalPath =
+            "https://github.com/yuhuotech/mactask/releases/download/../../../../evil/repo/releases/download/v0.2.1/evil.zip"
+        let traversalURL = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "14.0",
+            archive: .init(
+                name: "evil.zip",
+                url: traversalPath,
+                sha256: goodSHA, size: 1024),
+            releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try traversalURL.validated() }
+
+        let encodedTraversalURL = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "14.0",
+            archive: .init(
+                name: "evil.zip",
+                url: "https://github.com/yuhuotech/mactask/releases/download/%2e%2e/%2e%2e/evil/evil.zip",
+                sha256: goodSHA, size: 1024),
+            releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try encodedTraversalURL.validated() }
+
+        let badMinOS = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "invalid",
+            archive: valid.archive, releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try badMinOS.validated() }
+
+        let queryURL = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "14.0",
+            archive: .init(
+                name: "MacTask-universal-0.2.1.zip",
+                url: valid.archive.url + "?foo=bar",
+                sha256: goodSHA, size: 1024),
+            releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try queryURL.validated() }
+
+        let filenameMismatch = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "14.0",
+            archive: .init(
+                name: "Different.zip",
+                url: valid.archive.url,
+                sha256: goodSHA, size: 1024),
+            releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try filenameMismatch.validated() }
+
+        let futureOS = ReleaseManifest(
+            version: "0.2.1", build: "2", tag: "v0.2.1", minimumSystemVersion: "99.0",
+            archive: valid.archive, releaseURL: nil, publishedAt: nil)
+        #expect(throws: UpdateError.self) { try futureOS.validated() }
     }
 
     @Test func verifierComputesSHA256AndRejectsUnsignedBundles() throws {
@@ -412,6 +460,37 @@ struct UpdaterTests {
         } else {
             Issue.record("Expected failed state, got \(failUpdater.state)")
         }
+
+        // Manifest requiring a newer macOS version must not be offered and must stop without trying fallback mirrors.
+        let futureManifest = ReleaseManifest(
+            version: "9.9.9", build: "99", tag: "v9.9.9", minimumSystemVersion: "99.0",
+            archive: .init(
+                name: "MacTask-universal-9.9.9.zip",
+                url: "https://github.com/yuhuotech/mactask/releases/download/v9.9.9/MacTask-universal-9.9.9.zip",
+                sha256: String(repeating: "c", count: 64), size: 100),
+            releaseURL: nil, publishedAt: nil)
+        let futureData = try JSONEncoder().encode(futureManifest)
+        let futureTransport = MockUpdateTransport(fetchHandler: { _, _ in futureData })
+        let futureUpdater = Updater(
+            currentVersion: AppVersion(major: 0, minor: 2, patch: 0),
+            sources: [
+                UpdateSource(
+                    id: "m1", displayName: "源 1", proxyPrefix: "https://m1.example/", checkTimeout: 2,
+                    downloadTimeout: 5),
+                UpdateSource(
+                    id: "m2", displayName: "源 2", proxyPrefix: nil, checkTimeout: 2, downloadTimeout: 5),
+            ],
+            transport: futureTransport)
+        await futureUpdater.checkForUpdates(userInitiated: false)
+        #expect(futureUpdater.state == .idle)
+        #expect(futureTransport.fetchedURLs.count == 1)
+        await futureUpdater.checkForUpdates(userInitiated: true)
+        if case .failed(let message) = futureUpdater.state {
+            #expect(message.contains("macOS 99.0"))
+        } else {
+            Issue.record("Expected failed OS requirement state, got \(futureUpdater.state)")
+        }
+        #expect(futureTransport.fetchedURLs.count == 2)
     }
 
     @Test func urlSessionTransportStreamsChunksAndRejectsNon2xx() async throws {
@@ -456,6 +535,17 @@ struct UpdaterTests {
             _ = try await transport.downloadFile(
                 from: URL(string: "https://\(host)/err")!, timeout: 5, onProgress: { _ in })
         }
+
+        // Strict size caps reject oversized manifest payloads and oversized archive streams.
+        let strictTransport = URLSessionUpdateTransport(
+            session: session, maxManifestBytes: 5, maxArchiveBytes: 1_024)
+        await #expect(throws: Error.self) {
+            _ = try await strictTransport.fetchData(from: URL(string: "https://\(host)/ok.json")!, timeout: 5)
+        }
+        await #expect(throws: Error.self) {
+            _ = try await strictTransport.downloadFile(
+                from: URL(string: "https://\(host)/big.zip")!, timeout: 5, onProgress: { _ in })
+        }
     }
 
     @MainActor @Test func updaterRejectsFailedSignatureAndMissingBundleInZip() async throws {
@@ -464,8 +554,9 @@ struct UpdaterTests {
 
         // Test all UpdateError descriptions and bundleVersion helper.
         let errors: [UpdateError] = [
-            .invalidManifest("m"), .allSourcesFailed("s"), .checksumMismatch, .invalidBundle("b"),
-            .signatureInvalid("sig"), .unsupportedInstallLocation("loc"), .installFailed("inst"),
+            .invalidManifest("m"), .unsupportedSystemVersion("15.0"), .allSourcesFailed("s"), .checksumMismatch,
+            .invalidBundle("b"), .signatureInvalid("sig"), .unsupportedInstallLocation("loc"),
+            .installFailed("inst"),
         ]
         for err in errors { #expect(err.errorDescription?.isEmpty == false) }
         #expect(Updater.bundleVersion(bundle: .main).major >= 0)
