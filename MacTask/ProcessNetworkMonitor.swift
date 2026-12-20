@@ -351,8 +351,9 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
                         }
                         continue
                     }
-                    if count < 0 && (errno == EAGAIN || errno == EINTR) {
-                        return
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        if errno == EAGAIN { return }
                     }
                     if let trailing = buffer.flushRemaining(), !trailing.isEmpty {
                         continuation.yield(trailing)
@@ -372,6 +373,8 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
             source.setCancelHandler {
                 try? readHandle.close()
             }
+            // 先于 terminationHandler / onTermination 恢复 DispatchSource，确保任何路径的 source.cancel() 绝不会命中挂起态。
+            source.resume()
 
             process.terminationHandler = { proc in
                 let failedExit = proc.terminationReason == .exit && proc.terminationStatus != 0
@@ -409,8 +412,6 @@ struct LiveNettopLineStreamFactory: NettopLineStreamFactory {
                 }
                 source.cancel()
             }
-
-            source.resume()
         }
     }
 }

@@ -402,6 +402,16 @@ struct InsightsTests {
         }
         #expect(exitFailedCleanly)
 
+        // Repeated immediate cancellation right after launching a short-lived process must never race source.resume().
+        let fastSuccessFactory = LiveNettopLineStreamFactory(scriptPath: "/usr/bin/true")
+        for _ in 0..<5 {
+            let task = Task {
+                for try await _ in fastSuccessFactory.streamLines(scope: .external) {}
+            }
+            task.cancel()
+            _ = try? await task.value
+        }
+
         // Active long-lived stream responds to termination notification and live scope switching.
         factory.keepOpen = true
         netMonitor.start()
