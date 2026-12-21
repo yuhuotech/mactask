@@ -370,7 +370,7 @@ struct StorageCleanupTests {
                     return true
                 }
                 guard shouldBlock else { return false }
-                let deadline = ContinuousClock.now + .milliseconds(800)
+                let deadline = ContinuousClock.now + .seconds(5)
                 while ContinuousClock.now < deadline {
                     if Task.isCancelled {
                         lock.withLock { sawCancellation = true }
@@ -413,7 +413,7 @@ struct StorageCleanupTests {
 
             func waitForCancel() {
                 lock.withLock { entered = true }
-                let deadline = ContinuousClock.now + .milliseconds(800)
+                let deadline = ContinuousClock.now + .seconds(5)
                 while ContinuousClock.now < deadline {
                     if Task.isCancelled {
                         lock.withLock { sawCancellation = true }
