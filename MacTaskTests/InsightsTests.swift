@@ -1066,7 +1066,7 @@ struct InsightsTests {
         } else {
             Issue.record("Expected finished state")
         }
-        try await Task.sleep(for: .milliseconds(150))
+        try await waitUntil(timeout: .seconds(2)) { reclaimer.state == .idle }
         #expect(reclaimer.state == .idle)
 
         let failingReclaimer = MemoryReclaimer(

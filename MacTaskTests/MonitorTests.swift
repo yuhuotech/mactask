@@ -150,7 +150,7 @@ struct MonitorTests {
 
         // 超过宽限期仍被遮挡则自动暂停以省电。
         monitor.setVisible(.main, false)
-        try await Task.sleep(for: .milliseconds(220))
+        try await waitUntil(timeout: .seconds(2)) { !monitor.mainVisible }
         #expect(!monitor.mainVisible)
         #expect(monitor.isMainWindowOpen)
 
@@ -386,7 +386,9 @@ struct MonitorTests {
         #expect(openCalls == 1)
         #expect(dockEvents == [true])
         // 等待 showMainWindow 内 DispatchQueue.main.async 下一轮 RunLoop 补激活完成并清理行为标记。
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitUntil(timeout: .seconds(2)) {
+            !window.collectionBehavior.contains(.moveToActiveSpace)
+        }
         #expect(!window.collectionBehavior.contains(.moveToActiveSpace))
 
         // WindowObserver.View 挂入窗口后应响应遮挡状态变化与关闭通知，并在移出窗口后解绑。
