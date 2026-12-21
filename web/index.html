@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MacTask — 轻量、克制的 macOS 原生系统监控与进程守护控制台</title>
+    <meta
+      name="description"
+      content="MacTask 是一款专为 macOS 14+ 打造的零第三方依赖 Swift 6 原生系统监控工具：集成 CPU、内存释放、AppleSMC 能耗与渐进续航、APFS 存储清理、非 root 应用级实时网速与 CPU 守护引擎。"
+    />
+    <meta name="theme-color" content="#080a0f" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="MacTask — macOS 原生六维系统监控与进程守护控制台" />
+    <meta
+      property="og:description"
+      content="Swift 6 原生编写 · 零第三方依赖 · Apple 公证通用包 · 稳态 <1% CPU，息屏零唤醒。"
+    />
+    <meta property="og:image" content="./assets/icons/icon-1-slate.png" />
+    <meta name="twitter:card" content="summary" />
+    <link rel="icon" type="image/png" href="./assets/icons/icon-1-slate.png" />
+    <link rel="apple-touch-icon" href="./assets/icons/icon-1-slate.png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="ambient-canvas" aria-hidden="true">
+      <div class="ambient-orb ambient-orb--blue"></div>
+      <div class="ambient-orb ambient-orb--violet"></div>
+      <div class="ambient-orb ambient-orb--teal"></div>
+      <div class="ambient-grid"></div>
+    </div>
+
+    <div class="site-shell">
+      <header class="top-nav">
+        <a class="brand-link" href="#top">
+          <img
+            class="brand-icon js-brand-icon"
+            src="./assets/icons/icon-1-slate.png"
+            alt="MacTask 图标"
+            width="28"
+            height="28"
+          />
+          <span class="brand-name">MacTask</span>
+          <span class="version-pill js-version-tag">v0.2.14</span>
+        </a>
+
+        <nav class="nav-links" aria-label="主导航">
+          <a href="#workbench">六维工作台</a>
+          <a href="#architecture">省电与安全</a>
+          <a href="#icons">原生图标</a>
+          <a href="#download">下载安装</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button
+            class="icon-btn"
+            id="theme-toggle"
+            type="button"
+            aria-label="切换浅色或深色外观"
+            title="切换深空岩 / 霜白外观"
+          >
+            <svg id="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg id="theme-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+
+          <a
+            class="icon-btn"
+            href="https://github.com/yuhuotech/mactask"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="访问 GitHub 仓库"
+            title="GitHub 开源仓库"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.69-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.06.79 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+            </svg>
+          </a>
+
+          <a class="btn btn--primary btn--sm js-dmg-link" href="#download">
+            下载 DMG
+          </a>
+        </div>
+      </header>
+
+      <main id="top">
+        <!-- Hero Section -->
+        <section class="hero">
+          <div class="container hero-grid">
+            <div>
+              <div class="eyebrow">
+                <span class="eyebrow-dot"></span>
+                <span>Swift 6 原生编写 · 零第三方依赖 · Apple 公证通用包</span>
+              </div>
+
+              <h1 class="hero-title">
+                轻量、克制的<br />
+                <span class="gradient-text">macOS 原生系统控制台</span>
+              </h1>
+
+              <p class="hero-lead">
+                在顶部状态栏安静驻留，一眼洞悉 CPU、内存、AppleSMC 实时能耗、APFS 存储清理、应用级网速与进程 CPU 守护。非 root 运行、零埋点、息屏零唤醒，让你专注手头工作而不被监控工具本身拖慢。
+              </p>
+
+              <div class="hero-cta">
+                <a class="btn btn--primary js-dmg-link" href="https://github.com/yuhuotech/mactask/releases/latest">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="7 10 12 15 17 10"></polyline>
+                    <line x1="12" y1="15" x2="12" y2="3"></line>
+                  </svg>
+                  <span class="js-dmg-btn-label">下载 MacTask v0.2.14</span>
+                </a>
+                <a class="btn btn--secondary" href="#workbench">
+                  在线体验六维界面
+                </a>
+              </div>
+
+              <div class="hero-meta">
+                <span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  macOS 14.0+ (Sonoma 及以上)
+                </span>
+                <span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  Apple Silicon &amp; Intel 通用
+                </span>
+                <span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  国内加速源自动更新
+                </span>
+              </div>
+
+              <div class="hero-stats">
+                <div class="stat-chip">
+                  <span class="stat-chip__val">0</span>
+                  <span class="stat-chip__label">第三方依赖包</span>
+                </div>
+                <div class="stat-chip">
+                  <span class="stat-chip__val">&lt; 1%</span>
+                  <span class="stat-chip__label">弹窗常开稳态 CPU</span>
+                </div>
+                <div class="stat-chip">
+                  <span class="stat-chip__val">6 维</span>
+                  <span class="stat-chip__label">监控 · 清理 · 守护一体</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Interactive macOS Menu Bar + MacTask Popover Replica -->
+            <div class="hero-stage">
+              <div class="stage-glow"></div>
+
+              <div class="mac-menubar" aria-label="模拟 macOS 顶部状态栏">
+                <div class="mac-menubar__left">
+                  <span></span>
+                  <span>Finder</span>
+                  <span>文件</span>
+                  <span>编辑</span>
+                </div>
+                <div class="mac-menubar__right">
+                  <button
+                    class="status-item-btn"
+                    id="menubar-toggle"
+                    type="button"
+                    aria-expanded="true"
+                    aria-controls="mt-popover"
+                    title="点击展开或收起 MacTask 状态栏面板"
+                  >
+                    <span class="status-ring-mini">
+                      <svg viewBox="0 0 20 20" aria-hidden="true">
+                        <circle cx="10" cy="10" r="7.6" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.8"></circle>
+                        <circle id="menubar-ring-arc" cx="10" cy="10" r="7.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="47.75" stroke-dashoffset="42"></circle>
+                      </svg>
+                      <span class="tabular" id="menubar-cpu-text">11</span>
+                    </span>
+                    <span class="status-sep"></span>
+                    <span class="status-speed-mini tabular">
+                      <span id="menubar-up-text">↑ 18.0 K/s</span>
+                      <span id="menubar-down-text">↓ 242 K/s</span>
+                    </span>
+                  </button>
+                  <span class="tabular" id="menubar-clock">19:55</span>
+                </div>
+              </div>
+
+              <div class="popover-hint">
+                <span>点击上方状态栏图标可收起 / 展开</span>
+              </div>
+
+              <aside class="mt-popover" id="mt-popover" aria-label="MacTask 状态栏下拉面板实时模拟">
+                <div class="mt-pop-header">
+                  <img
+                    class="js-brand-icon"
+                    src="./assets/icons/icon-1-slate.png"
+                    alt="MacTask"
+                    width="22"
+                    height="22"
+                  />
+                  <span class="mt-pop-header__title">MacTask</span>
+                  <span class="mt-pop-header__ver tabular js-version-tag">v0.2.14</span>
+                  <span class="mt-pop-header__pill">已公证</span>
+                </div>
+
+                <div class="mt-rings">
+                  <button class="mt-ring-tile" type="button" data-jump-section="cpu">
+                    <div class="ring-gauge">
+                      <svg viewBox="0 0 54 54" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="grad-cpu" x1="0" y1="0" x2="1" y2="1">
+                            <stop offset="0%" stop-color="var(--cpu)"></stop>
+                            <stop offset="100%" stop-color="var(--cpu-end)"></stop>
+                          </linearGradient>
+                        </defs>
+                        <circle class="ring-gauge__track" cx="27" cy="27" r="21"></circle>
+                        <circle class="ring-gauge__fill" id="pop-ring-cpu" cx="27" cy="27" r="21" stroke="url(#grad-cpu)" stroke-dasharray="131.95" stroke-dashoffset="116"></circle>
+                      </svg>
+                      <span class="ring-gauge__val tabular" id="pop-val-cpu">11%</span>
+                    </div>
+                    <span class="mt-ring-tile__label">CPU</span>
+                    <span class="mt-ring-tile__sub tabular" id="pop-sub-cpu">11.4%</span>
+                  </button>
+
+                  <button class="mt-ring-tile" type="button" data-jump-section="memory">
+                    <div class="ring-gauge">
+                      <svg viewBox="0 0 54 54" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="grad-mem" x1="0" y1="0" x2="1" y2="1">
+                            <stop offset="0%" stop-color="var(--memory)"></stop>
+                            <stop offset="100%" stop-color="var(--memory-end)"></stop>
+                          </linearGradient>
+                        </defs>
+                        <circle class="ring-gauge__track" cx="27" cy="27" r="21"></circle>
+                        <circle class="ring-gauge__fill" id="pop-ring-mem" cx="27" cy="27" r="21" stroke="url(#grad-mem)" stroke-dasharray="131.95" stroke-dashoffset="51"></circle>
+                      </svg>
+                      <span class="ring-gauge__val tabular" id="pop-val-mem">61%</span>
+                    </div>
+                    <span class="mt-ring-tile__label">内存</span>
+                    <span class="mt-ring-tile__sub tabular" id="pop-sub-mem">21.8 GB</span>
+                  </button>
+
+                  <button class="mt-ring-tile" type="button" data-jump-section="storage">
+                    <div class="ring-gauge">
+                      <svg viewBox="0 0 54 54" aria-hidden="true">
+                        <defs>
+                          <linearGradient id="grad-disk" x1="0" y1="0" x2="1" y2="1">
+                            <stop offset="0%" stop-color="var(--disk)"></stop>
+                            <stop offset="100%" stop-color="var(--disk-end)"></stop>
+                          </linearGradient>
+                        </defs>
+                        <circle class="ring-gauge__track" cx="27" cy="27" r="21"></circle>
+                        <circle class="ring-gauge__fill" id="pop-ring-disk" cx="27" cy="27" r="21" stroke="url(#grad-disk)" stroke-dasharray="131.95" stroke-dashoffset="50"></circle>
+                      </svg>
+                      <span class="ring-gauge__val tabular" id="pop-val-disk">62%</span>
+                    </div>
+                    <span class="mt-ring-tile__label">存储</span>
+                    <span class="mt-ring-tile__sub tabular" id="pop-sub-disk">剩 382 GB</span>
+                  </button>
+                </div>
+
+                <div class="mt-dual-cards">
+                  <button class="mt-mini-card" type="button" data-jump-section="network">
+                    <div class="mt-mini-card__head">
+                      <span class="icon-badge" style="color: var(--cpu); background: color-mix(in srgb, var(--cpu) 18%, transparent);">⇅</span>
+                      <span>实时网速</span>
+                      <span class="live-dot"></span>
+                    </div>
+                    <div class="mt-kv-row">
+                      <span class="mt-kv-row__icon" style="color: var(--upload); background: color-mix(in srgb, var(--upload) 18%, transparent);">↑</span>
+                      <span class="mt-kv-row__label">上行</span>
+                      <span class="mt-kv-row__val tabular" id="pop-net-up">18.0 K/s</span>
+                    </div>
+                    <div class="mt-kv-row">
+                      <span class="mt-kv-row__icon" style="color: var(--download); background: color-mix(in srgb, var(--download) 18%, transparent);">↓</span>
+                      <span class="mt-kv-row__label">下行</span>
+                      <span class="mt-kv-row__val tabular" id="pop-net-down">242 K/s</span>
+                    </div>
+                  </button>
+
+                  <button class="mt-mini-card" type="button" data-jump-section="energy">
+                    <div class="mt-mini-card__head">
+                      <span class="icon-badge" style="color: var(--energy); background: color-mix(in srgb, var(--energy) 18%, transparent);">⚡</span>
+                      <span>实时能耗</span>
+                      <span class="battery-pill tabular" id="pop-battery">86%</span>
+                    </div>
+                    <div class="mt-kv-row">
+                      <span class="mt-kv-row__icon" style="color: var(--energy); background: color-mix(in srgb, var(--energy) 18%, transparent);">⚡</span>
+                      <span class="mt-kv-row__label">整机</span>
+                      <span class="mt-kv-row__val tabular" id="pop-watts">8.4 W</span>
+                    </div>
+                    <div class="mt-kv-row">
+                      <span class="mt-kv-row__icon" style="color: var(--energy); background: color-mix(in srgb, var(--energy) 18%, transparent);">◔</span>
+                      <span class="mt-kv-row__label">续航</span>
+                      <span class="mt-kv-row__val tabular" id="pop-runtime">16h 50m</span>
+                    </div>
+                  </button>
+                </div>
+
+                <div class="mt-top-card">
+                  <div class="mt-top-head">
+                    <span class="icon-badge" id="pop-top-icon" style="color: var(--cpu); background: color-mix(in srgb, var(--cpu) 18%, transparent);">●</span>
+                    <span id="pop-top-title">CPU 占用最高</span>
+                    <div class="mt-seg" role="tablist" aria-label="排行模式切换">
+                      <button type="button" class="is-active" data-mode="cpu" aria-selected="true">CPU</button>
+                      <button type="button" data-mode="energy" aria-selected="false">能耗</button>
+                    </div>
+                  </div>
+                  <div class="mt-proc-list" id="pop-proc-list"></div>
+                </div>
+
+                <button class="mt-watchdog-strip" type="button" data-jump-section="watchdog">
+                  <span style="color: var(--watchdog);">◆</span>
+                  <span>CPU 守护中 · 2 条规则</span>
+                  <span>管理 ›</span>
+                </button>
+
+                <div class="mt-pop-footer">
+                  <button class="mt-pop-btn" type="button" data-jump-section="cpu">打开主窗口</button>
+                  <button class="mt-pop-btn mt-pop-btn--ghost" id="pop-collapse-btn" type="button">收起</button>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </section>
+
+        <!-- Interactive 6D Main Window Showcase -->
+        <section class="section reveal" id="workbench">
+          <div class="container">
+            <div class="section-header">
+              <span class="section-kicker">Interactive Workbench</span>
+              <h2 class="section-title">主窗口六维工作区，一屏掌控整机脉搏</h2>
+              <p class="section-desc">
+                下方是 MacTask 主窗口的交互预览：点击左侧 6 个分区切换视图，在内存页点击「释放内存」体验温和整理动效，或点击任意进程查看底部详情抽屉。
+              </p>
+            </div>
+
+            <div class="mac-window" aria-label="MacTask 六维主窗口交互演示">
+              <div class="mac-window__titlebar">
+                <div class="traffic-lights" aria-hidden="true">
+                  <span class="traffic-dot traffic-dot--red"></span>
+                  <span class="traffic-dot traffic-dot--yellow"></span>
+                  <span class="traffic-dot traffic-dot--green"></span>
+                </div>
+                <div class="window-title-center">
+                  <span>MacTask</span>
+                  <span style="opacity: 0.4;">·</span>
+                  <span id="win-section-crumb">CPU 监控</span>
+                </div>
+                <label class="window-search-mock">
+                  <span>⌕</span>
+                  <input id="win-search" type="search" placeholder="筛选进程或 PID" autocomplete="off" />
+                  <kbd>⌘F</kbd>
+                </label>
+              </div>
+
+              <div class="mac-window__body">
+                <nav class="win-sidebar" id="win-sidebar" aria-label="六维工作区切换">
+                  <div class="win-sidebar__group">系统监控</div>
+
+                  <button class="sidebar-tab is-active" type="button" data-section="cpu" style="--tab-accent: var(--cpu);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--cpu); background: color-mix(in srgb, var(--cpu) 18%, transparent);">C</span>
+                      <span>CPU</span>
+                      <span class="sidebar-tab__readout tabular" id="sb-cpu">11.4%</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <div class="mini-meter"><div class="mini-meter__bar" id="sb-cpu-bar" style="width: 11%; background: var(--cpu);"></div></div>
+                      <span>近 60 秒负载</span>
+                    </div>
+                  </button>
+
+                  <button class="sidebar-tab" type="button" data-section="memory" style="--tab-accent: var(--memory);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--memory); background: color-mix(in srgb, var(--memory) 18%, transparent);">M</span>
+                      <span>内存</span>
+                      <span class="sidebar-tab__readout tabular" id="sb-mem">61%</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <div class="mini-meter"><div class="mini-meter__bar" id="sb-mem-bar" style="width: 61%; background: var(--memory);"></div></div>
+                      <span class="tabular" id="sb-mem-sub">21.8 GB / 36.0 GB</span>
+                    </div>
+                  </button>
+
+                  <button class="sidebar-tab" type="button" data-section="energy" style="--tab-accent: var(--energy);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--energy); background: color-mix(in srgb, var(--energy) 18%, transparent);">⚡</span>
+                      <span>能耗</span>
+                      <span class="sidebar-tab__readout tabular" id="sb-energy">8.4 W</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <div class="mini-meter"><div class="mini-meter__bar" id="sb-energy-bar" style="width: 16%; background: var(--energy);"></div></div>
+                      <span class="tabular" id="sb-energy-sub">电池 86% · 剩 16h 50m</span>
+                    </div>
+                  </button>
+
+                  <button class="sidebar-tab" type="button" data-section="storage" style="--tab-accent: var(--disk);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--disk); background: color-mix(in srgb, var(--disk) 18%, transparent);">D</span>
+                      <span>存储</span>
+                      <span class="sidebar-tab__readout tabular" id="sb-disk">62%</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <div class="mini-meter"><div class="mini-meter__bar" style="width: 62%; background: var(--disk);"></div></div>
+                      <span>剩 382 GB / 1 TB</span>
+                    </div>
+                  </button>
+
+                  <button class="sidebar-tab" type="button" data-section="network" style="--tab-accent: var(--download);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--download); background: color-mix(in srgb, var(--download) 18%, transparent);">⇅</span>
+                      <span>实时网速</span>
+                      <span class="sidebar-tab__readout tabular" id="sb-net">260 K/s</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <span class="tabular" id="sb-net-sub">↓ 242 K/s · ↑ 18 K/s</span>
+                    </div>
+                  </button>
+
+                  <button class="sidebar-tab" type="button" data-section="watchdog" style="--tab-accent: var(--watchdog);">
+                    <div class="sidebar-tab__top">
+                      <span class="icon-badge" style="color: var(--watchdog); background: color-mix(in srgb, var(--watchdog) 18%, transparent);">◆</span>
+                      <span>CPU 守护</span>
+                      <span class="sidebar-tab__readout">2 条</span>
+                    </div>
+                    <div class="sidebar-tab__sub">
+                      <span>实时监控白名单</span>
+                    </div>
+                  </button>
+
+                  <div class="win-sidebar__foot">
+                    <span class="live-dot" style="margin-left: 0;"></span>
+                    <span>MacTask</span>
+                    <span class="tabular js-version-tag">v0.2.14</span>
+                  </div>
+                </nav>
+
+                <div class="win-main">
+                  <div class="win-header" id="win-header"></div>
+                  <div class="win-content" id="win-content"></div>
+                  <div class="win-inspector" id="win-inspector" hidden></div>
+                  <div class="win-footer">
+                    <span id="win-footer-left">6 个活跃演示进程 · 按 CPU 降序</span>
+                    <span class="tabular" id="win-footer-right">每 2 秒同步采样</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Engineering & Architecture Bento Grid -->
+        <section class="section reveal" id="architecture">
+          <div class="container">
+            <div class="section-header">
+              <span class="section-kicker">Architecture &amp; Craft</span>
+              <h2 class="section-title">不刷存在感的系统工具，才是好工具</h2>
+              <p class="section-desc">
+                从 Mach 内核接口到 SwiftUI 渲染管线，每一处开销都经过实测压榨与边界守护。
+              </p>
+            </div>
+
+            <div class="bento-grid">
+              <article class="bento-card bento-card--wide" style="--card-accent: var(--energy);">
+                <div class="bento-card__head">
+                  <span class="icon-badge icon-badge--lg" style="color: var(--energy); background: color-mix(in srgb, var(--energy) 16%, transparent);">⚡</span>
+                  <h3>极致省电策略，自己绝不霸榜</h3>
+                </div>
+                <p>
+                  弹窗与主窗口各自独立按可见性门控数据通道：隐藏主窗口彻底冻结零重算，弹窗宿主复用零冷建风暴；关闭全部窗口后自动停止进程扫描与网速流采集，息屏瞬间暂停所有定时器实现 0 唤醒。
+                </p>
+                <div class="power-timeline">
+                  <div class="power-step">
+                    <span class="power-step__val tabular">0 唤醒</span>
+                    <span class="power-step__lbl">息屏 / 整机休眠自动全停</span>
+                  </div>
+                  <div class="power-step">
+                    <span class="power-step__val tabular">&lt; 1%</span>
+                    <span class="power-step__lbl">状态栏面板稳态自身 CPU</span>
+                  </div>
+                  <div class="power-step">
+                    <span class="power-step__val tabular">E 核 + 2s</span>
+                    <span class="power-step__lbl">低电量自动降频与能效调度</span>
+                  </div>
+                </div>
+              </article>
+
+              <article class="bento-card bento-card--narrow" style="--card-accent: var(--cpu);">
+                <div class="bento-card__head">
+                  <span class="icon-badge icon-badge--lg" style="color: var(--cpu); background: color-mix(in srgb, var(--cpu) 16%, transparent);">❖</span>
+                  <h3>零第三方依赖原生栈</h3>
+                </div>
+                <p>
+                  100% Swift 6 + SwiftUI + AppKit，直连 Mach / sysctl / proc_pid_rusage / IOKit AppleSMC / CoreGraphics / SMAppService，无 Electron、无臃肿框架、无后台常驻 root 守护进程。
+                </p>
+                <div class="pill-list">
+                  <span class="tech-pill">Swift 6</span>
+                  <span class="tech-pill">AppleSMC</span>
+                  <span class="tech-pill">proc_pid_rusage</span>
+                  <span class="tech-pill">nettop PTY</span>
+                  <span class="tech-pill">SMAppService</span>
+                </div>
+              </article>
+
+              <article class="bento-card bento-card--half" style="--card-accent: var(--disk);">
+                <div class="bento-card__head">
+                  <span class="icon-badge icon-badge--lg" style="color: var(--disk); background: color-mix(in srgb, var(--disk) 16%, transparent);">◆</span>
+                  <h3>透明克制的多重安全护栏</h3>
+                </div>
+                <p>
+                  全程普通用户权限运行、零埋点零上报。结束进程校验微秒级启动时间戳防 PID 复用误杀；内存释放接入内核压力分级与多重熔断；磁盘清理强拦截系统目录、13 项苹果核心同步缓存与运行中应用包；自动更新强制 SHA-256 与 Apple Developer ID 验签。
+                </p>
+                <div class="pill-list">
+                  <span class="tech-pill">非 root 运行</span>
+                  <span class="tech-pill">零遥测隐私</span>
+                  <span class="tech-pill">StorageDeleteGuard</span>
+                  <span class="tech-pill">SHA-256 + 验签</span>
+                </div>
+              </article>
+
+              <article class="bento-card bento-card--half" style="--card-accent: var(--watchdog);">
+                <div class="bento-card__head">
+                  <span class="icon-badge icon-badge--lg" style="color: var(--watchdog); background: color-mix(in srgb, var(--watchdog) 16%, transparent);">⌘</span>
+                  <h3>细节强迫症级原生交互</h3>
+                </div>
+                <p>
+                  开主窗口显示程序坞图标，关窗自动隐藏转入状态栏静默驻留；状态栏下拉面板原生兼容全屏 Space 悬浮并归还焦点；支持 ⌘F 跨工作区即时聚焦搜索、Esc 逐层收起，内置国内加速 + GitHub 直连双通道自动更新。
+                </p>
+                <div class="pill-list">
+                  <span class="tech-pill">动态 Dock 显隐</span>
+                  <span class="tech-pill">全屏 Space 悬浮</span>
+                  <span class="tech-pill">⌘F 全局聚焦</span>
+                  <span class="tech-pill">双通道自动更新</span>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- Native Icon Theme Gallery -->
+        <section class="section reveal" id="icons">
+          <div class="container">
+            <div class="section-header">
+              <span class="section-kicker">Vector Icon Themes</span>
+              <h2 class="section-title">三套低饱和度原生矢量图标</h2>
+              <p class="section-desc">
+                由零依赖 CoreGraphics 脚本实时生成 10 档完整分辨率 <code>.icns</code>，点击下方任意方案即可切换预览整站与下拉面板图标。
+              </p>
+            </div>
+
+            <div class="icons-showcase" id="icon-gallery"></div>
+
+            <div class="command-bar">
+              <code id="icon-command-text">swift scripts/generate-icon.swift slate</code>
+              <button class="copy-btn" id="copy-icon-cmd" type="button">复制切换命令</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Download & Install Hub -->
+        <section class="section reveal" id="download">
+          <div class="container">
+            <div class="download-panel">
+              <div>
+                <span class="section-kicker">Download &amp; Install</span>
+                <h2 class="section-title" style="margin-bottom: 10px;">
+                  获取最新公证版 <span class="js-version-tag">v0.2.14</span>
+                </h2>
+                <p class="section-desc">
+                  已通过 Apple Developer ID 签名与公证，拖入「应用程序」即可运行，无需绕过安全提示。支持一键切换国内加速下载源。
+                </p>
+
+                <div class="mirror-switcher" id="mirror-switcher" role="group" aria-label="选择下载通道"></div>
+
+                <div class="download-actions">
+                  <a class="btn btn--primary js-dmg-link" id="download-dmg-btn" href="https://github.com/yuhuotech/mactask/releases/latest">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="7 10 12 15 17 10"></polyline>
+                      <line x1="12" y1="15" x2="12" y2="3"></line>
+                    </svg>
+                    <span id="download-dmg-text">下载 DMG 安装包</span>
+                  </a>
+                  <a class="btn btn--secondary js-zip-link" id="download-zip-btn" href="https://github.com/yuhuotech/mactask/releases/latest">
+                    <span id="download-zip-text">下载 ZIP 压缩包</span>
+                  </a>
+                  <a class="btn btn--secondary js-release-link" href="https://github.com/yuhuotech/mactask/releases/latest" target="_blank" rel="noopener noreferrer">
+                    全部版本说明 ↗
+                  </a>
+                </div>
+
+                <div class="release-footnote tabular">
+                  <span id="release-date-text">发布日期：2026-12-21</span>
+                  <span id="release-mirror-hint">当前通道：GitHub 直连</span>
+                  <span>支持 macOS 14.0+ · Universal</span>
+                </div>
+              </div>
+
+              <div class="source-box">
+                <div class="source-box__head">
+                  <span>或从源码本地构建（Xcode 16+ / Swift 6）</span>
+                  <button class="copy-btn" id="copy-build-cmd" type="button">复制命令</button>
+                </div>
+                <pre id="build-cmd-code">git clone https://github.com/yuhuotech/mactask.git
+cd mactask
+bash scripts/build.sh local
+open build/MacTask.app</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="site-footer">
+        <div class="container footer-inner">
+          <div>
+            <strong>MacTask</strong> · 开源 macOS 原生系统监控与进程守护控制台 · 零遥测、零云端上传
+          </div>
+          <div class="footer-links">
+            <a href="https://github.com/yuhuotech/mactask" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+            <a href="https://github.com/yuhuotech/mactask/releases" target="_blank" rel="noopener noreferrer">Release 历史</a>
+            <a href="https://github.com/yuhuotech/mactask/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+            <a href="#top">返回顶部 ↑</a>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
