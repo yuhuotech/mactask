@@ -497,11 +497,21 @@ struct InsightsTests {
         #expect(InspectorFormat.duration(7_380) == "2 小时 3 分")
         #expect(InspectorFormat.duration(90_000) == "1 天 1 小时")
 
-        // App bundle path extraction for Finder reveal.
+        // App bundle path extraction for Finder reveal (including nested apps, Unicode, and short/boundary paths).
         #expect(
             InspectorFormat.revealPath(from: "/Applications/WeChat.app/Contents/MacOS/WeChat")
                 == "/Applications/WeChat.app")
+        #expect(
+            InspectorFormat.revealPath(
+                from: "/Applications/企业微信.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper")
+                == "/Applications/企业微信.app")
+        #expect(InspectorFormat.revealPath(from: "/A.app/Contents/") == "/A.app")
+        #expect(
+            InspectorFormat.revealPath(from: "/Applications/Demo.app/MacOS/Demo")
+                == "/Applications/Demo.app/MacOS/Demo")
         #expect(InspectorFormat.revealPath(from: "/usr/bin/python3") == "/usr/bin/python3")
+        #expect(InspectorFormat.revealPath(from: "/bin/sh") == "/bin/sh")
+        #expect(InspectorFormat.revealPath(from: "") == "")
 
         // KERN_PROCARGS2 binary parser handles normal args, truncation, and malformed payloads.
         var payload = Data()

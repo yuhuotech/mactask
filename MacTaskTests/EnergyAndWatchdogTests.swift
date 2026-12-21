@@ -1466,4 +1466,48 @@ struct EnergyAndWatchdogTests {
         _ = await sampler.status(reset: true, now: t0.addingTimeInterval(3_600))
         #expect(reader.batteryOnlyReadCount == 3)
     }
+
+    @MainActor @Test func watchdogIngestEarlyReturnsWhenDisabledSleepingOrWithoutRules() {
+        let fm = FileManager.default
+        let tempFile = fm.temporaryDirectory.appendingPathComponent("mactask-wd-early-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: tempFile) }
+
+        let controller = CPUWatchdogController(storageURL: tempFile, currentPID: 999)
+        let row = ProcessRow(
+            id: ProcessID(pid: 42, start: 10),
+            name: "Worker",
+            cpu: 250,
+            memory: 1024,
+            executablePath: "/Applications/Worker.app/Contents/MacOS/Worker"
+        )
+        let snap = Snapshot(timestamp: Date(), cpu: 50, rows: [row])
+
+        // 1. 无规则时直接早返回，不产生事件或运行态条目。
+        controller.ingest(snapshot: snap)
+        #expect(controller.runtimeByRule.isEmpty)
+        #expect(controller.events.isEmpty)
+
+        // 2. 添加规则但关闭总开关时早返回，不累计超标命中。
+        let rule = CPUWatchdogRule(
+            name: "Worker",
+            targetKind: .application,
+            appBundlePath: "/Applications/Worker.app",
+            cpuThreshold: 100,
+            consecutiveChecks: 1,
+            checkIntervalSeconds: 2,
+            action: .notifyOnly
+        )
+        controller.addOrUpdateRule(rule)
+        controller.isEnabled = false
+        controller.ingest(snapshot: snap)
+        #expect(controller.runtimeByRule[rule.id]?.consecutiveHits == 0)
+        #expect(controller.events.isEmpty)
+
+        // 3. 休眠状态下早返回，不触发规则。
+        controller.isEnabled = true
+        controller.setSleeping(true)
+        controller.ingest(snapshot: snap)
+        #expect(controller.runtimeByRule[rule.id]?.consecutiveHits == 0)
+        #expect(controller.events.isEmpty)
+    }
 }

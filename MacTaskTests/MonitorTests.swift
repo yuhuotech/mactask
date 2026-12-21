@@ -426,4 +426,86 @@ struct MonitorTests {
         #expect(monitor.snapshot.memory?.used == duringReclaim.memory?.used)
         #expect(monitor.snapshot.rows == [noisyRow])
     }
+
+    @MainActor @Test func surfaceScopedSnapshotsAndStatusIsolateHiddenViews() {
+        let monitor = Monitor(mainOcclusionGrace: .zero)
+        defer { monitor.setSleeping(true) }
+
+        let rowA = row(101, 12.5, 4096)
+        let snap1 = Snapshot(
+            timestamp: Date(timeIntervalSince1970: 1_000),
+            cpu: 12.5,
+            memory: Capacity(used: 400, total: 1000),
+            rows: [rowA]
+        )
+        // 主窗口与弹窗均不可见时，写入 snapshot 不应推动 mainSnapshot 或 panelSnapshot 更新。
+        monitor.apply(snap1)
+        #expect(monitor.snapshot.cpu == 12.5)
+        #expect(monitor.mainSnapshot.cpu == nil)
+        #expect(monitor.panelSnapshot.cpu == nil)
+        #expect(!monitor.mainVisible && !monitor.panelVisible)
+
+        // 仅打开弹窗时，立即同步最新快照到 panelSnapshot，而隐藏的主窗口 mainSnapshot 保持冻结。
+        monitor.setVisible(.panel, true)
+        #expect(monitor.panelVisible && !monitor.mainVisible)
+        #expect(monitor.panelSnapshot.cpu == 12.5)
+        #expect(monitor.mainSnapshot.cpu == nil)
+
+        let rowB = row(202, 24.0, 8192)
+        let snap2 = Snapshot(
+            timestamp: Date(timeIntervalSince1970: 1_002),
+            cpu: 24.0,
+            memory: Capacity(used: 500, total: 1000),
+            rows: [rowB, rowA]
+        )
+        monitor.apply(snap2)
+        #expect(monitor.panelSnapshot.cpu == 24.0)
+        #expect(monitor.mainSnapshot.cpu == nil)
+
+        // 内存回收与终止进程写回同样仅同步至当前可见面。
+        monitor.applyReclaimedMemory(Capacity(used: 420, total: 1000))
+        #expect(monitor.panelSnapshot.memory?.used == 420)
+        #expect(monitor.mainSnapshot.memory == nil)
+        monitor.markProcessTerminated(pid: 202, expectedStartMicros: 1, message: "已结束")
+        #expect(monitor.panelSnapshot.rows.map(\.id.pid) == [101])
+        #expect(monitor.mainSnapshot.rows.isEmpty)
+
+        // 收起弹窗后，后续快照不再更新已缓存的 panelSnapshot；打开主窗口时立刻同步最新快照。
+        monitor.setVisible(.panel, false)
+        #expect(!monitor.panelVisible)
+        let snap3 = Snapshot(
+            timestamp: Date(timeIntervalSince1970: 1_004),
+            cpu: 35.0,
+            memory: Capacity(used: 600, total: 1000),
+            rows: [rowB]
+        )
+        monitor.apply(snap3)
+        #expect(monitor.panelSnapshot.cpu == 24.0)
+
+        monitor.setVisible(.main, true)
+        #expect(monitor.mainVisible)
+        #expect(monitor.mainSnapshot.cpu == 35.0)
+        #expect(monitor.panelSnapshot.cpu == 24.0)
+
+        // 整机休眠时所有界面的快照与状态通道全部清零，不残留陈旧读数。
+        monitor.setSleeping(true)
+        #expect(monitor.mainSnapshot.timestamp == nil && monitor.mainSnapshot.rows.isEmpty)
+        #expect(monitor.panelSnapshot.timestamp == nil && monitor.panelSnapshot.rows.isEmpty)
+        #expect(monitor.mainStatus.cpu == nil && monitor.panelStatus.cpu == nil)
+    }
+
+    @Test func processRusagePermissionPrecheckByUID() {
+        var entry = kinfo_proc()
+        entry.kp_eproc.e_ucred.cr_uid = 501
+        entry.kp_eproc.e_pcred.p_ruid = 502
+        entry.kp_eproc.e_pcred.p_svuid = 503
+
+        // root (0) 可查询全部进程。
+        #expect(SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: 0))
+        // 非 root 仅允许匹配 cr_uid / p_ruid / p_svuid 任一身份的进程。
+        #expect(SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: 501))
+        #expect(SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: 502))
+        #expect(SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: 503))
+        #expect(!SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: 504))
+    }
 }

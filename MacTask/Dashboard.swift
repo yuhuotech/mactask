@@ -39,8 +39,11 @@ struct Dashboard: View {
     @State private var watchdogEditor: WatchdogEditorContext?
 
     var body: some View {
-        let snapshot = monitor.snapshot
-        let rows = snapshot.filtered(query: monitor.query, order: monitor.order)
+        let snapshot = monitor.mainSnapshot
+        let rows =
+            monitor.section.isProcessList
+            ? snapshot.filtered(query: monitor.query, order: monitor.order)
+            : []
         let accent = Theme.metricAccent(.cpu, scheme: scheme)
 
         HStack(spacing: 0) {
@@ -102,7 +105,7 @@ struct Dashboard: View {
         .onChange(of: storage.breadcrumbs) { _, _ in
             selectedStorageEntry = nil
         }
-        .onChange(of: monitor.snapshot.timestamp) { _, _ in
+        .onChange(of: monitor.mainSnapshot.timestamp) { _, _ in
             if monitor.section.supportsProcessSelection && monitor.selection != nil {
                 refreshInspector()
             } else if monitor.section == .network && selectedNetworkPID != nil {
@@ -113,7 +116,7 @@ struct Dashboard: View {
             WatchdogRuleEditorSheet(
                 initialRule: context.rule,
                 isEditing: context.isEditing,
-                runningProcesses: monitor.snapshot.rows,
+                runningProcesses: monitor.mainSnapshot.rows,
                 onSave: { saved in
                     watchdog.addOrUpdateRule(saved)
                     watchdogEditor = nil
@@ -174,7 +177,7 @@ struct Dashboard: View {
                     section: section,
                     selected: monitor.section == section,
                     snapshot: snapshot,
-                    status: monitor.status,
+                    monitor: monitor,
                     watchdog: watchdog
                 ) {
                     monitor.selectSection(section)
@@ -368,7 +371,10 @@ struct Dashboard: View {
                     .frame(width: 230)
                 }
             }
-            .animation(.easeInOut(duration: 0.32), value: snapshot.memory?.used)
+            .animation(
+                memoryReclaimer.state != .idle ? .easeInOut(duration: 0.32) : nil,
+                value: snapshot.memory?.used
+            )
             .animation(.easeInOut(duration: 0.22), value: memoryReclaimer.state)
             .padding(.horizontal, 20)
 
@@ -567,7 +573,7 @@ struct Dashboard: View {
             .padding(.horizontal, 20)
 
         case .network:
-            let status = monitor.status
+            let status = monitor.mainStatus
             let downColor = Theme.downloadColor(for: scheme)
             let upColor = Theme.uploadColor(for: scheme)
             let activeApps = (networkMonitor?.filtered(query: monitor.query) ?? []).filter { $0.totalRate > 0 }
@@ -798,7 +804,7 @@ struct Dashboard: View {
             )
         case .network:
             if let networkMonitor {
-                let physicalTotal = monitor.status.speed.map { $0.upload + $0.download }
+                let physicalTotal = monitor.mainStatus.speed.map { $0.upload + $0.download }
                 NetworkView(
                     networkMonitor: networkMonitor,
                     selectedPID: $selectedNetworkPID,
@@ -893,7 +899,7 @@ struct Dashboard: View {
             if let pid = selectedNetworkPID, let detail = inspectedProcess {
                 let netRow = networkMonitor?.rows.first { $0.pid == pid }
                 let procRow = snapshot.rows.first { $0.id.pid == pid }
-                let physicalTotal = monitor.status.speed.map { $0.upload + $0.download }
+                let physicalTotal = monitor.mainStatus.speed.map { $0.upload + $0.download }
                 let isVirtual = netRow?.isLikelyVirtualTraffic(physicalTotalRate: physicalTotal) ?? false
                 VStack(spacing: 0) {
                     Rectangle().fill(Theme.subtleSeparator(for: scheme)).frame(height: 0.75)
@@ -1058,7 +1064,7 @@ struct Dashboard: View {
 
     private func footerBar(snapshot: Snapshot, rows: [ProcessRow]) -> some View {
         HStack(spacing: 10) {
-            Text(footerSummary(rows: rows))
+            Text(footerSummary(snapshot: snapshot, rows: rows))
                 .monospacedDigit()
 
             if !monitor.query.isEmpty {
@@ -1171,15 +1177,15 @@ struct Dashboard: View {
         }
     }
 
-    private func footerSummary(rows: [ProcessRow]) -> String {
+    private func footerSummary(snapshot: Snapshot, rows: [ProcessRow]) -> String {
         switch monitor.section {
         case .cpu, .memory:
             return "\(rows.count) 个进程"
         case .energy:
-            let energyCount = monitor.snapshot.filteredEnergy(
+            let energyCount = snapshot.filteredEnergy(
                 query: monitor.query, order: monitor.energyOrder
             ).count
-            let windowText = EnergyFormat.windowDuration(monitor.snapshot.energyWindowSeconds)
+            let windowText = EnergyFormat.windowDuration(snapshot.energyWindowSeconds)
             return "\(energyCount) 个进程 · 1h能耗（\(windowText)）· 不含屏幕与受限系统进程"
         case .storage:
             if storage.mode == .cleanup {
@@ -1278,11 +1284,64 @@ struct Dashboard: View {
     }
 }
 
+// 仅在网络侧边栏项内单独订阅 mainStatus，避免每 1 秒网速刷新触发整个 Dashboard 重建与进程表重绘。
+private struct SidebarNetworkHeaderValue: View {
+    let monitor: Monitor
+    let selected: Bool
+    let accent: Color
+
+    var body: some View {
+        let text: String = {
+            guard let speed = monitor.mainStatus.speed else { return "—" }
+            return NetworkSpeed.format(speed.upload + speed.download)
+        }()
+        Text(text)
+            .font(.system(size: 12, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(selected ? accent : .primary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct SidebarNetworkSubtitle: View {
+    let monitor: Monitor
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let status = monitor.mainStatus
+        let downColor = Theme.downloadColor(for: scheme)
+        let upColor = Theme.uploadColor(for: scheme)
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(downColor)
+                Text(status.download)
+            }
+            HStack(spacing: 2) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(upColor)
+                Text(status.upload)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 10, weight: .medium, design: .rounded))
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .padding(.leading, 29)
+    }
+}
+
 private struct SidebarMetricRow: View {
     let section: DashboardSection
     let selected: Bool
     let snapshot: Snapshot
-    let status: StatusReading
+    let monitor: Monitor
     let watchdog: CPUWatchdogController
     let action: () -> Void
 
@@ -1292,8 +1351,6 @@ private struct SidebarMetricRow: View {
     var body: some View {
         let info = metricStyle
         let sectionAccent = info.gradient.start
-        let downColor = Theme.downloadColor(for: scheme)
-        let upColor = Theme.uploadColor(for: scheme)
 
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
@@ -1310,36 +1367,20 @@ private struct SidebarMetricRow: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
-                    Text(primaryReadout)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(selected || info.alert ? sectionAccent : .primary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    if section == .network {
+                        SidebarNetworkHeaderValue(monitor: monitor, selected: selected, accent: sectionAccent)
+                    } else {
+                        Text(primaryReadout)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(selected || info.alert ? sectionAccent : .primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
 
                 if section == .network {
-                    HStack(spacing: 6) {
-                        HStack(spacing: 2) {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(downColor)
-                            Text(status.download)
-                        }
-                        HStack(spacing: 2) {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 8.5, weight: .bold))
-                                .foregroundStyle(upColor)
-                            Text(status.upload)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .padding(.leading, 29)
+                    SidebarNetworkSubtitle(monitor: monitor)
                 } else if section == .watchdog {
                     Text(secondaryReadout)
                         .font(.system(size: 10, design: .rounded))
@@ -1411,8 +1452,7 @@ private struct SidebarMetricRow: View {
         case .storage:
             return snapshot.disk.map { "\(Int(($0.ratio * 100).rounded()))%" } ?? "—"
         case .network:
-            guard let speed = status.speed else { return "—" }
-            return NetworkSpeed.format(speed.upload + speed.download)
+            return "—"
         case .watchdog:
             guard watchdog.isEnabled else { return "暂停" }
             return "\(watchdog.enabledRuleCount) 条"

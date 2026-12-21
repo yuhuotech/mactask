@@ -134,6 +134,7 @@ actor SystemSampler {
     func handleSystemSleep() {
         statusTicks = nil
         traffic = nil
+        processMeta.removeAll(keepingCapacity: false)
         energyWindow.reset()
         lastBackgroundEnergyTick = nil
         lastBatteryPoll = nil
@@ -171,13 +172,23 @@ actor SystemSampler {
         return result
     }
 
+    static func canQueryProcessRusage(entry: kinfo_proc, effectiveUID: uid_t) -> Bool {
+        if effectiveUID == 0 { return true }
+        return entry.kp_eproc.e_ucred.cr_uid == effectiveUID
+            || entry.kp_eproc.e_pcred.p_ruid == effectiveUID
+            || entry.kp_eproc.e_pcred.p_svuid == effectiveUID
+    }
+
     private func recordLightweightEnergyCheckpoint(now: Date) {
         guard let list = try? DarwinSysctl.readProcessList() else { return }
+        let euid = geteuid()
         var samples: [(id: ProcessID, totalEnergyNJ: UInt64)] = []
         samples.reserveCapacity(list.count)
         for entry in list {
             let proc = entry.kp_proc
-            guard proc.p_stat != SZOMB else { continue }
+            guard proc.p_stat != SZOMB, Self.canQueryProcessRusage(entry: entry, effectiveUID: euid) else {
+                continue
+            }
             let pid = proc.p_pid
             let start = proc.p_un.__p_starttime
             let id = ProcessID(pid: pid, start: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec))
@@ -196,7 +207,6 @@ actor SystemSampler {
             previousTicks = nil
             previousTime = nil
             previousUsage.removeAll(keepingCapacity: true)
-            processMeta.removeAll(keepingCapacity: true)
         }
 
         var result = Snapshot()
@@ -297,6 +307,7 @@ actor SystemSampler {
         pendingRows.reserveCapacity(list.count)
         var denied = 0
         var failed = 0
+        let euid = geteuid()
         var buffer = [CChar](repeating: 0, count: 256)
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         for entry in list {
@@ -305,6 +316,15 @@ actor SystemSampler {
             let pid = proc.p_pid
             let start = proc.p_un.__p_starttime
             let id = ProcessID(pid: pid, start: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec))
+            let comm = withUnsafeBytes(of: &proc.p_comm) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            // 非 root 进程查询其他 UID 的 proc_pid_rusage 必然返回 EPERM，直接按 UID 预筛省去近三成无效系统调用。
+            guard Self.canQueryProcessRusage(entry: entry, effectiveUID: euid) else {
+                denied += 1
+                pendingRows.append((id, comm, nil, nil, nil, nil, nil))
+                continue
+            }
             var info = rusage_info_v6()
             let status = withUnsafeMutableBytes(of: &info) {
                 proc_pid_rusage(pid, RUSAGE_INFO_V6, $0.baseAddress!.assumingMemoryBound(to: rusage_info_t?.self))
@@ -314,9 +334,6 @@ actor SystemSampler {
             var memory: UInt64?
             var energyWatts: Double?
             var idleWakeupsPerSecond: Double?
-            let comm = withUnsafeBytes(of: &proc.p_comm) {
-                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-            }
             var name = comm
             var executablePath: String?
             if status == 0 {

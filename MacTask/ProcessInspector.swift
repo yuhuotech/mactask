@@ -185,12 +185,38 @@ enum InspectorFormat {
         return "\(days) 天 \(remHours) 小时"
     }
 
+    private static let appContentsMarkerUTF8: [UInt8] = Array(".app/Contents/".utf8)
+
     // 若可执行文件位于 *.app/Contents/... 内，在访达中定位 .app 包本体而不是内部二进制。
+    // 使用纯 UTF-8 字节扫描替代 Foundation String.range(of:)，避免高频进程扫描中的 NSString 桥接与区域排序开销。
     static func revealPath(from executablePath: String) -> String {
-        guard let range = executablePath.range(of: ".app/Contents/") else {
-            return executablePath
+        let utf8 = executablePath.utf8
+        let marker = appContentsMarkerUTF8
+        let markerCount = marker.count
+        guard utf8.count >= markerCount else { return executablePath }
+        let firstByte = marker[0]
+        var cursor = utf8.startIndex
+        let lastPossibleStart = utf8.index(utf8.endIndex, offsetBy: -markerCount)
+        while cursor <= lastPossibleStart {
+            if utf8[cursor] == firstByte {
+                var matched = true
+                var idx = utf8.index(after: cursor)
+                for offset in 1..<markerCount {
+                    if utf8[idx] != marker[offset] {
+                        matched = false
+                        break
+                    }
+                    utf8.formIndex(after: &idx)
+                }
+                if matched {
+                    let appEnd = utf8.index(cursor, offsetBy: 4)
+                    return String(executablePath[..<appEnd])
+                }
+            }
+            if cursor == lastPossibleStart { break }
+            utf8.formIndex(after: &cursor)
         }
-        return String(executablePath[..<range.lowerBound]) + ".app"
+        return executablePath
     }
 
     // 解析 sysctl KERN_PROCARGS2 返回的二进制布局：argc(Int32) + exec_path\0 + padding\0* + argv[0]\0...argv[argc-1]\0

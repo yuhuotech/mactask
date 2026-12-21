@@ -70,32 +70,34 @@ final class MenuPopoverPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+// 禁用 NSHostingController 默认的自动约束极值计算，避免每次数值刷新触发全树 minSize()/sizeThatFits()。
 private final class PanelHostingController<Content: View>: NSHostingController<Content> {
-    var onLayoutSizeChange: ((NSSize) -> Void)?
-    private var lastReportedSize: NSSize = .zero
+    override init(rootView: Content) {
+        super.init(rootView: rootView)
+        sizingOptions = []
+    }
 
-    override func viewDidLayout() {
-        super.viewDidLayout()
-        let fitting = view.fittingSize
-        guard fitting.width > 0, fitting.height > 0 else { return }
-        if abs(fitting.width - lastReportedSize.width) > 0.5 || abs(fitting.height - lastReportedSize.height) > 0.5
-        {
-            lastReportedSize = fitting
-            onLayoutSizeChange?(fitting)
-        }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not implemented")
     }
 }
 
 // 原生固定宽度 NSStatusItem + 全屏兼容的按需 NSPanel + 右键快捷菜单。
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
+    private static let panelWidth: CGFloat = 356
+    private static let minPanelHeight: CGFloat = 200
+
     private let monitor: Monitor
     private let updater: Updater
     private let loginItem: LoginItemManager
     private let watchdog: CPUWatchdogController?
     private let statusItem: NSStatusItem
     private let panel: MenuPopoverPanel
+    private var panelContainer: NSVisualEffectView?
     private var hostingController: PanelHostingController<MenuPanel>?
+    private var lastContentHeight: CGFloat = 0
     private var activeAnchor: NSRect?
     private var activeScreenFrame: NSRect?
     private var activeAnchorWindow: NSWindow?
@@ -154,7 +156,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     func closePopover(recordAutoDismiss: Bool = false, restoreFocus: Bool = true) {
-        guard panel.isVisible || hostingController != nil else { return }
+        guard panel.isVisible else { return }
         if recordAutoDismiss {
             lastAutoClosedAt = ProcessInfo.processInfo.systemUptime
             lastAutoClosedAnchor = activeAnchor
@@ -164,8 +166,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         removeDismissMonitors()
         panel.orderOut(nil)
-        panel.contentView = nil
-        hostingController = nil
+        // 复用弹窗宿主视图树避免每次重开全量重建，同时暂停背景模糊与数据订阅保证收起态零开销。
+        panelContainer?.state = .inactive
         activeAnchor = nil
         activeScreenFrame = nil
         activeAnchorWindow = nil
@@ -185,14 +187,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    func showPopover() {
-        guard !panel.isVisible else { return }
-        guard let (anchorFrame, screenFrame, anchorWindow) = resolvePlacement() else { return }
-        previousApplication = NSWorkspace.shared.frontmostApplication
-        activeAnchor = anchorFrame
-        activeScreenFrame = screenFrame
-        activeAnchorWindow = anchorWindow
-
+    private func ensurePopoverContent() -> (NSVisualEffectView, PanelHostingController<MenuPanel>) {
+        if let container = panelContainer, let hosting = hostingController {
+            return (container, hosting)
+        }
         let root = MenuPanel(
             monitor: monitor,
             updater: updater,
@@ -200,13 +198,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             onOpenMain: { [weak self] in
                 self?.closePopover(restoreFocus: false)
                 self?.monitor.showMainWindow()
+            },
+            onLayoutNeeded: { [weak self] in
+                self?.schedulePanelResize()
             }
         )
         let hosting = PanelHostingController(rootView: root)
         hosting.view.translatesAutoresizingMaskIntoConstraints = false
-        hosting.onLayoutSizeChange = { [weak self] newSize in
-            self?.repositionPanel(to: newSize)
-        }
         hostingController = hosting
 
         let container = NSVisualEffectView()
@@ -218,9 +216,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         container.layer?.cornerCurve = .continuous
         container.layer?.masksToBounds = true
         container.layer?.borderWidth = 0.75
-        container.effectiveAppearance.performAsCurrentDrawingAppearance {
-            container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        }
         container.addSubview(hosting.view)
         NSLayoutConstraint.activate([
             hosting.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
@@ -229,14 +224,45 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             hosting.view.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
         panel.contentView = container
+        panelContainer = container
+        return (container, hosting)
+    }
 
-        monitor.setVisible(.panel, true)
-        container.layoutSubtreeIfNeeded()
-        let initialSize = hosting.view.fittingSize
-        let size = NSSize(
-            width: max(356, initialSize.width),
-            height: max(200, initialSize.height)
-        )
+    private func schedulePanelResize() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible, let hosting = self.hostingController else { return }
+            let measured = hosting.view.fittingSize.height
+            guard measured > 0, abs(measured - self.lastContentHeight) > 0.5 else { return }
+            self.lastContentHeight = measured
+            let targetSize = NSSize(width: Self.panelWidth, height: max(Self.minPanelHeight, measured))
+            self.repositionPanel(to: targetSize)
+        }
+    }
+
+    func showPopover() {
+        guard !panel.isVisible else { return }
+        guard let (anchorFrame, screenFrame, anchorWindow) = resolvePlacement() else { return }
+        previousApplication = NSWorkspace.shared.frontmostApplication
+        activeAnchor = anchorFrame
+        activeScreenFrame = screenFrame
+        activeAnchorWindow = anchorWindow
+
+        let (container, hosting) = ensurePopoverContent()
+        container.state = .active
+        container.effectiveAppearance.performAsCurrentDrawingAppearance {
+            container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        }
+
+        let initialHeight: CGFloat
+        if lastContentHeight > 0 {
+            initialHeight = lastContentHeight
+        } else {
+            container.layoutSubtreeIfNeeded()
+            let measured = hosting.view.fittingSize.height
+            initialHeight = measured > 0 ? measured : 440
+            lastContentHeight = initialHeight
+        }
+        let size = NSSize(width: Self.panelWidth, height: max(Self.minPanelHeight, initialHeight))
         let menuHeight = NSStatusBar.system.thickness
         panel.setFrame(
             StatusBarPanelLayout.frame(
@@ -248,6 +274,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         panel.orderFrontRegardless()
         panel.makeKey()
         panel.invalidateShadow()
+        // 在面板布局并显示后再激活采样订阅，避免首次冷建视图树的耗时计入首个采样周期。
+        monitor.setVisible(.panel, true)
         if animate {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.12

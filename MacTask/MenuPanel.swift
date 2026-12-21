@@ -6,26 +6,44 @@ private enum MenuTopMode: String, CaseIterable {
     case energy = "能耗"
 }
 
+private enum UpdateBannerLayoutKind: Equatable {
+    case idle, checking, upToDate, available, downloading, verifying, installing, failed
+
+    init(_ state: Updater.State) {
+        switch state {
+        case .idle: self = .idle
+        case .checking: self = .checking
+        case .upToDate: self = .upToDate
+        case .available: self = .available
+        case .downloading: self = .downloading
+        case .verifying: self = .verifying
+        case .installing: self = .installing
+        case .failed: self = .failed
+        }
+    }
+}
+
 struct MenuPanel: View {
     let monitor: Monitor
     let updater: Updater
     var watchdog: CPUWatchdogController?
     let onOpenMain: () -> Void
+    var onLayoutNeeded: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
     @State private var hoverCheckUpdate = false
     @State private var hoverOpenMain = false
     @State private var hoverQuit = false
-    @State private var topMode: MenuTopMode = .cpu
 
     var body: some View {
-        let snapshot = monitor.snapshot
+        let showWatchdog = watchdog.map { $0.isActivelyMonitoring || $0.latestEvent != nil } == true
+        let bannerKind = UpdateBannerLayoutKind(updater.state)
         VStack(alignment: .leading, spacing: 10) {
             header
             Rectangle()
                 .fill(Theme.subtleSeparator(for: scheme))
                 .frame(height: 0.75)
-            heroResources(snapshot: snapshot)
+            MenuHeroResourcesSection(monitor: monitor, onOpenMain: onOpenMain)
             HStack(spacing: 8) {
                 MenuDualCardTile(
                     accent: Theme.networkAccent(for: scheme),
@@ -33,45 +51,28 @@ struct MenuPanel: View {
                     action: {
                         monitor.selectSection(.network)
                         onOpenMain()
+                    },
+                    content: {
+                        MenuNetworkCompactCard(monitor: monitor)
                     }
-                ) {
-                    MenuNetworkCompactCard(status: monitor.status)
-                }
+                )
 
-                let energyHelpText: String = {
-                    if let detail = snapshot.energy?.battery?.estimatedRuntime?.tooltipDetail {
-                        return "\(detail)\n点击在主窗口查看整机功率与 1h 累计能耗"
-                    }
-                    return "在主窗口查看整机功率与 1h 累计能耗"
-                }()
-
-                MenuDualCardTile(
-                    accent: Theme.energyAccent(level: snapshot.energy?.loadLevel ?? .normal, scheme: scheme),
-                    helpText: energyHelpText,
-                    action: {
-                        monitor.selectSection(.energy)
-                        onOpenMain()
-                    }
-                ) {
-                    EnergyMenuCard(reading: snapshot.energy)
-                }
+                MenuEnergyDualCard(monitor: monitor, onOpenMain: onOpenMain)
             }
             .fixedSize(horizontal: false, vertical: true)
-            topProcesses(snapshot: snapshot)
-            if let watchdog, watchdog.isActivelyMonitoring || watchdog.latestEvent != nil {
+            MenuTopProcessesSection(monitor: monitor, onOpenMain: onOpenMain)
+            if let watchdog, showWatchdog {
                 watchdogStrip(watchdog: watchdog)
             }
-            let criticalWarnings = snapshot.warnings.filter { !$0.contains("进程权限受限") }
-            if !criticalWarnings.isEmpty {
-                noticeStrip(
-                    text: criticalWarnings.joined(separator: " · "), symbol: "exclamationmark.triangle.fill")
-            }
+            MenuWarningsSection(monitor: monitor, onWarningsChange: onLayoutNeeded)
             UpdateBanner(updater: updater)
             footer
         }
         .padding(14)
         .frame(width: 356)
         .background(Theme.windowCanvas(for: scheme).opacity(scheme == .dark ? 0.92 : 0.95))
+        .onChange(of: showWatchdog) { _, _ in onLayoutNeeded?() }
+        .onChange(of: bannerKind) { _, _ in onLayoutNeeded?() }
     }
 
     private var header: some View {
@@ -122,110 +123,6 @@ struct MenuPanel: View {
         }
     }
 
-    private func heroResources(snapshot: Snapshot) -> some View {
-        HStack(spacing: 8) {
-            MenuRingTile(
-                resource: .cpu,
-                snapshot: snapshot,
-                action: {
-                    monitor.selectSection(.cpu)
-                    onOpenMain()
-                }
-            )
-            MenuRingTile(
-                resource: .memory,
-                snapshot: snapshot,
-                action: {
-                    monitor.selectSection(.memory)
-                    onOpenMain()
-                }
-            )
-            MenuRingTile(
-                resource: .disk,
-                snapshot: snapshot,
-                action: {
-                    monitor.selectSection(.storage)
-                    onOpenMain()
-                }
-            )
-        }
-    }
-
-    private func topProcesses(snapshot: Snapshot) -> some View {
-        let accent =
-            topMode == .cpu
-            ? Theme.metricAccent(.cpu, scheme: scheme)
-            : Theme.energyAccent(level: .normal, scheme: scheme)
-        let rows = topMode == .cpu ? snapshot.top : snapshot.topEnergy
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                IconBadge(
-                    symbol: topMode == .cpu ? "flame.fill" : "bolt.fill",
-                    accent: accent,
-                    size: 20,
-                    iconSize: 10
-                )
-                Text(topMode == .cpu ? "CPU 占用最高" : "1h能耗最高")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Spacer()
-                HStack(spacing: 2) {
-                    ForEach(MenuTopMode.allCases, id: \.self) { mode in
-                        let selected = topMode == mode
-                        let modeAccent =
-                            mode == .cpu
-                            ? Theme.metricAccent(.cpu, scheme: scheme)
-                            : Theme.energyAccent(level: .normal, scheme: scheme)
-                        Button {
-                            topMode = mode
-                        } label: {
-                            Text(mode.rawValue)
-                                .font(.system(size: 10, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? modeAccent : .secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(
-                                    selected ? modeAccent.opacity(scheme == .dark ? 0.22 : 0.13) : .clear,
-                                    in: Capsule()
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(2)
-                .background(Theme.wellFill(for: scheme), in: Capsule())
-            }
-
-            VStack(spacing: 2) {
-                if let error = snapshot.processError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
-                } else if rows.isEmpty {
-                    HStack(spacing: 6) {
-                        if snapshot.cpu == nil {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text(snapshot.cpu == nil ? "正在采集进程…" : "暂无可读进程")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
-                } else {
-                    ForEach(rows) { row in
-                        MenuProcessRow(row: row, mode: topMode) {
-                            monitor.locate(row, preferEnergy: topMode == .energy)
-                            onOpenMain()
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
-        }
-        .popoverSectionStyle(padding: 10)
-    }
-
     private func watchdogStrip(watchdog: CPUWatchdogController) -> some View {
         let accent = Theme.watchdogAccent(for: scheme)
         let title: String = {
@@ -268,34 +165,6 @@ struct MenuPanel: View {
         }
         .buttonStyle(.plain)
         .help("在主窗口查看和管理 CPU 守护规则")
-    }
-
-    private func noticeStrip(text: String, symbol: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 11))
-                .foregroundStyle(.orange)
-                .padding(.top, 1)
-            Text(text)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Theme.popoverCardFill(for: scheme))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.orange.opacity(scheme == .dark ? 0.14 : 0.08))
-                )
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
-        )
     }
 
     private var footer: some View {
@@ -365,6 +234,197 @@ struct MenuPanel: View {
             .onHover { hoverQuit = $0 }
         }
         .padding(.top, 2)
+    }
+}
+
+private struct MenuHeroResourcesSection: View {
+    let monitor: Monitor
+    let onOpenMain: () -> Void
+
+    var body: some View {
+        let snapshot = monitor.panelSnapshot
+        HStack(spacing: 8) {
+            MenuRingTile(
+                resource: .cpu,
+                snapshot: snapshot,
+                action: {
+                    monitor.selectSection(.cpu)
+                    onOpenMain()
+                }
+            )
+            MenuRingTile(
+                resource: .memory,
+                snapshot: snapshot,
+                action: {
+                    monitor.selectSection(.memory)
+                    onOpenMain()
+                }
+            )
+            MenuRingTile(
+                resource: .disk,
+                snapshot: snapshot,
+                action: {
+                    monitor.selectSection(.storage)
+                    onOpenMain()
+                }
+            )
+        }
+    }
+}
+
+private struct MenuEnergyDualCard: View {
+    let monitor: Monitor
+    let onOpenMain: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let energy = monitor.panelSnapshot.energy
+        let energyHelpText: String = {
+            if let detail = energy?.battery?.estimatedRuntime?.tooltipDetail {
+                return "\(detail)\n点击在主窗口查看整机功率与 1h 累计能耗"
+            }
+            return "在主窗口查看整机功率与 1h 累计能耗"
+        }()
+
+        MenuDualCardTile(
+            accent: Theme.energyAccent(level: energy?.loadLevel ?? .normal, scheme: scheme),
+            helpText: energyHelpText,
+            action: {
+                monitor.selectSection(.energy)
+                onOpenMain()
+            },
+            content: {
+                EnergyMenuCard(reading: energy)
+            }
+        )
+    }
+}
+
+private struct MenuTopProcessesSection: View {
+    let monitor: Monitor
+    let onOpenMain: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var topMode: MenuTopMode = .cpu
+
+    var body: some View {
+        let snapshot = monitor.panelSnapshot
+        let accent =
+            topMode == .cpu
+            ? Theme.metricAccent(.cpu, scheme: scheme)
+            : Theme.energyAccent(level: .normal, scheme: scheme)
+        let rows = topMode == .cpu ? snapshot.top : snapshot.topEnergy
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                IconBadge(
+                    symbol: topMode == .cpu ? "flame.fill" : "bolt.fill",
+                    accent: accent,
+                    size: 20,
+                    iconSize: 10
+                )
+                Text(topMode == .cpu ? "CPU 占用最高" : "1h能耗最高")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach(MenuTopMode.allCases, id: \.self) { mode in
+                        let selected = topMode == mode
+                        let modeAccent =
+                            mode == .cpu
+                            ? Theme.metricAccent(.cpu, scheme: scheme)
+                            : Theme.energyAccent(level: .normal, scheme: scheme)
+                        Button {
+                            topMode = mode
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? modeAccent : .secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    selected ? modeAccent.opacity(scheme == .dark ? 0.22 : 0.13) : .clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Theme.wellFill(for: scheme), in: Capsule())
+            }
+
+            VStack(spacing: 2) {
+                if let error = snapshot.processError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
+                } else if rows.isEmpty {
+                    HStack(spacing: 6) {
+                        if snapshot.cpu == nil {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(snapshot.cpu == nil ? "正在采集进程…" : "暂无可读进程")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
+                } else {
+                    // 按固定槽位索引就地更新前 5 行，避免进程名次波动时反复销毁重建 Button/HoverResponder/Meter 视图节点。
+                    ForEach(0..<rows.count, id: \.self) { index in
+                        let row = rows[index]
+                        MenuProcessRow(row: row, mode: topMode) {
+                            monitor.locate(row, preferEnergy: topMode == .energy)
+                            onOpenMain()
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+        }
+        .popoverSectionStyle(padding: 10)
+    }
+}
+
+private struct MenuWarningsSection: View {
+    let monitor: Monitor
+    var onWarningsChange: (() -> Void)?
+
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let criticalWarnings = monitor.panelSnapshot.warnings.filter { !$0.contains("进程权限受限") }
+        Group {
+            if !criticalWarnings.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text(criticalWarnings.joined(separator: " · "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Theme.popoverCardFill(for: scheme))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.orange.opacity(scheme == .dark ? 0.14 : 0.08))
+                        )
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 0.5)
+                )
+            }
+        }
+        .onChange(of: criticalWarnings) { _, _ in onWarningsChange?() }
     }
 }
 
@@ -562,11 +622,12 @@ private struct MenuDualCardTile<Content: View>: View {
 }
 
 private struct MenuNetworkCompactCard: View {
-    let status: StatusReading
+    let monitor: Monitor
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let status = monitor.panelStatus
         let upColor = Theme.uploadColor(for: scheme)
         let downColor = Theme.downloadColor(for: scheme)
         let netAccent = Theme.networkAccent(for: scheme)

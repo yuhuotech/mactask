@@ -44,6 +44,11 @@ final class Monitor: NSObject {
 
     private(set) var snapshot = Snapshot()
     private(set) var status = StatusReading()
+    // 按可见界面隔离的高频快照与状态通道：主窗口或下拉面板隐藏时不写入，避免不可见 SwiftUI 视图树持续重算。
+    private(set) var mainSnapshot = Snapshot()
+    private(set) var mainStatus = StatusReading()
+    private(set) var panelSnapshot = Snapshot()
+    private(set) var panelStatus = StatusReading()
     private(set) var history: [CPUPoint] = []
     private(set) var energyHistory: [CPUPoint] = []
     var query = ""
@@ -56,6 +61,7 @@ final class Monitor: NSObject {
     weak var mainWindow: NSWindow?
     private(set) var isMainWindowOpen = false
     private(set) var mainVisible = false
+    private(set) var panelVisible = false
     private(set) var isReclaimingMemory = false
     private(set) var searchFocusToken = 0
     var openMainWindow: (() -> Void)?
@@ -155,7 +161,29 @@ final class Monitor: NSObject {
     private func syncVisibleState() {
         let hasVisible = !visible.isEmpty
         visibleSurfaceFlag.withLock { $0 = hasVisible }
-        mainVisible = visible.contains(.main) && !isPowerPaused
+        let nextMainVisible = visible.contains(.main) && !isPowerPaused
+        let nextPanelVisible = visible.contains(.panel) && !isPowerPaused
+        let mainBecameVisible = nextMainVisible && !mainVisible
+        let panelBecameVisible = nextPanelVisible && !panelVisible
+        mainVisible = nextMainVisible
+        panelVisible = nextPanelVisible
+        if mainBecameVisible {
+            mainSnapshot = snapshot
+            if mainStatus.displayKey != status.displayKey {
+                mainStatus = status
+            }
+        }
+        if panelBecameVisible {
+            panelSnapshot = snapshot
+            if panelStatus.displayKey != status.displayKey {
+                panelStatus = status
+            }
+        }
+    }
+
+    private func publishSnapshot() {
+        if mainVisible { mainSnapshot = snapshot }
+        if panelVisible { panelSnapshot = snapshot }
     }
 
     private func stopPolling() {
@@ -196,9 +224,13 @@ final class Monitor: NSObject {
             stopStatusPolling()
             stopPolling()
             snapshot = Snapshot()
+            mainSnapshot = Snapshot()
+            panelSnapshot = Snapshot()
             history = []
             energyHistory = []
             updateStatus(StatusReading())
+            mainStatus = StatusReading()
+            panelStatus = StatusReading()
             pendingSleepReset = Task.detached(priority: .utility) { [sampler] in
                 await sampler.handleSystemSleep()
             }
@@ -258,6 +290,8 @@ final class Monitor: NSObject {
     private func updateStatus(_ reading: StatusReading) {
         guard reading.displayKey != status.displayKey else { return }
         status = reading
+        if mainVisible { mainStatus = reading }
+        if panelVisible { panelStatus = reading }
         onStatusChange?(reading)
     }
 
@@ -334,6 +368,7 @@ final class Monitor: NSObject {
         let preserveExistingRows = !snapshot.rows.isEmpty
         if !preserveExistingRows {
             snapshot = Snapshot()
+            publishSnapshot()
             history = []
             energyHistory = []
         }
@@ -355,9 +390,11 @@ final class Monitor: NSObject {
                         self.apply(next)
                     }
                 }
+                // 已有历史列表复用重开时直接按稳态 2 秒节拍，避免 1 秒内连跑两次全量采样抬高开窗首帧自身 CPU。
+                let fastWarmup = first && !preserveExistingRows
                 do {
                     try await Task.sleep(
-                        for: .seconds(first ? 1 : 2), tolerance: .milliseconds(first ? 20 : 400))
+                        for: .seconds(fastWarmup ? 1 : 2), tolerance: .milliseconds(fastWarmup ? 20 : 400))
                 } catch is CancellationError {
                     return
                 } catch {
@@ -382,6 +419,7 @@ final class Monitor: NSObject {
         snapshot.energy = next.energy ?? snapshot.energy
         snapshot.warnings = next.warnings
         snapshot.timestamp = next.timestamp
+        publishSnapshot()
     }
 
     func apply(_ next: Snapshot) {
@@ -394,6 +432,7 @@ final class Monitor: NSObject {
         } else {
             snapshot = next
         }
+        publishSnapshot()
         if let time = next.timestamp, let cpu = next.cpu {
             if let last = history.last, !(0...5).contains(time.timeIntervalSince(last.date)) {
                 history.removeAll()
@@ -431,6 +470,7 @@ final class Monitor: NSObject {
         isReclaimingMemory = false
         if let capacity {
             snapshot.memory = capacity
+            publishSnapshot()
         }
     }
 
@@ -485,6 +525,7 @@ final class Monitor: NSObject {
             return true
         }
         snapshot.rows.removeAll(where: matches)
+        publishSnapshot()
         if let selection, selection.pid == pid,
             expectedStartMicros == nil || selection.start == expectedStartMicros
         {

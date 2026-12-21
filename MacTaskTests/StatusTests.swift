@@ -380,6 +380,11 @@ struct StatusTests {
         #expect(updatedTitles == ["打开主窗口", "更新至 v9.9.9 并重启", "开机自动启动", "打开登录项设置…", "退出 MacTask"])
         #expect(updatedMenu.items.first { $0.title == "开机自动启动" }?.state == .on)
         controller.menuDidClose(updatedMenu)
+
+        // 面板未展示时调用 closePopover 必须保持幂等，不误关闭已有状态。
+        #expect(!controller.isPanelShown)
+        controller.closePopover()
+        #expect(!controller.isPanelShown)
     }
 
     @Test func themeLoadLevelsPaletteAndSparklineMath() {

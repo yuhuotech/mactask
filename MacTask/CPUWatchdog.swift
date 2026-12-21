@@ -1154,9 +1154,11 @@ actor WatchdogBackgroundSampler {
         var results: [WatchdogProcessSample] = []
         results.reserveCapacity(list.count)
 
+        let euid = geteuid()
         for entry in list {
             var proc = entry.kp_proc
-            guard proc.p_stat != SZOMB else { continue }
+            guard proc.p_stat != SZOMB, SystemSampler.canQueryProcessRusage(entry: entry, effectiveUID: euid)
+            else { continue }
             let pid = proc.p_pid
             let start = proc.p_un.__p_starttime
             let id = ProcessID(pid: pid, start: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec))
@@ -1396,6 +1398,10 @@ final class CPUWatchdogController {
 
     func ingest(snapshot: Snapshot) {
         guard snapshot.processError == nil, let timestamp = snapshot.timestamp else { return }
+        guard isEnabled, !sleeping, !rules.isEmpty else {
+            syncRuntimeSnapshot()
+            return
+        }
         let samples = snapshot.rows.map(WatchdogProcessSample.init(row:))
         evaluateSamples(samples, now: timestamp)
     }

@@ -172,32 +172,38 @@ struct Meter: View {
     var height: CGFloat = 8
     var showTicks: Bool = false
     var shimmering: Bool = false
+    var animated: Bool = false
 
     @Environment(\.colorScheme) private var scheme
 
     init(
-        value: Double?, color: Color, height: CGFloat = 8, showTicks: Bool = false, shimmering: Bool = false
+        value: Double?, color: Color, height: CGFloat = 8, showTicks: Bool = false, shimmering: Bool = false,
+        animated: Bool = false
     ) {
         self.value = value
         self.gradient = GradientPair(start: color, end: color.opacity(0.85))
         self.height = height
         self.showTicks = showTicks
         self.shimmering = shimmering
+        self.animated = animated
     }
 
     init(
         value: Double?, gradient: GradientPair, height: CGFloat = 8, showTicks: Bool = false,
-        shimmering: Bool = false
+        shimmering: Bool = false, animated: Bool = false
     ) {
         self.value = value
         self.gradient = gradient
         self.height = height
         self.showTicks = showTicks
         self.shimmering = shimmering
+        self.animated = animated
     }
 
     var body: some View {
         let clamped = value.map { min(1, max(0, $0)) }
+        let quantized = clamped.map { ($0 * 100).rounded() / 100 }
+        let isMini = height <= 4.5
         GeometryReader { proxy in
             ZStack(alignment: .leading) {
                 Capsule()
@@ -217,34 +223,40 @@ struct Meter: View {
                     }
                     .padding(.horizontal, 1)
                 }
-                if let clamped, clamped > 0 {
-                    let fillWidth = max(height, proxy.size.width * clamped)
+                if let quantized, quantized > 0 {
+                    let fillWidth = max(height, proxy.size.width * quantized)
                     let clampedWidth = min(proxy.size.width, fillWidth)
-                    Capsule()
-                        .fill(gradient.linear)
-                        .overlay(alignment: .top) {
-                            Capsule()
-                                .fill(
-                                    LinearGradient(
-                                        colors: [.white.opacity(scheme == .dark ? 0.22 : 0.38), .clear],
-                                        startPoint: .top,
-                                        endPoint: .bottom
+                    if isMini {
+                        Capsule()
+                            .fill(gradient.linear)
+                            .frame(width: clampedWidth)
+                    } else {
+                        Capsule()
+                            .fill(gradient.linear)
+                            .overlay(alignment: .top) {
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [.white.opacity(scheme == .dark ? 0.22 : 0.38), .clear],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
                                     )
-                                )
-                                .padding(.horizontal, 1)
-                                .frame(height: max(2, height * 0.48))
-                        }
-                        .overlay {
-                            if shimmering {
-                                MeterShimmerBand(width: clampedWidth)
-                                    .clipShape(Capsule())
+                                    .padding(.horizontal, 1)
+                                    .frame(height: max(2, height * 0.48))
                             }
-                        }
-                        .shadow(color: gradient.start.opacity(scheme == .dark ? 0.35 : 0.25), radius: 3, y: 1)
-                        .frame(width: clampedWidth)
+                            .overlay {
+                                if shimmering {
+                                    MeterShimmerBand(width: clampedWidth)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .shadow(color: gradient.start.opacity(scheme == .dark ? 0.35 : 0.25), radius: 3, y: 1)
+                            .frame(width: clampedWidth)
+                    }
                 }
             }
-            .animation(.easeOut(duration: 0.35), value: clamped)
+            .animation(animated ? .easeOut(duration: 0.35) : nil, value: quantized)
         }
         .frame(height: height)
         .accessibilityHidden(true)
@@ -284,23 +296,26 @@ struct RingGauge: View {
     let gradient: GradientPair
     var diameter: CGFloat = 48
     var lineWidth: CGFloat = 5.2
+    var animated: Bool = false
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let clamped = value.map { min(1, max(0, $0)) } ?? 0
+        // 按整数百分比量化弧长，与中心数字对齐，避免内存/存储微小浮点抖动触发 PaintShapeLayer 重绘。
+        let quantized = (clamped * 100).rounded() / 100
         ZStack {
             Circle()
                 .stroke(Theme.trackFill(for: scheme), lineWidth: lineWidth)
             Circle()
-                .trim(from: 0, to: clamped)
+                .trim(from: 0, to: quantized)
                 .stroke(gradient.ring, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .shadow(
-                    color: gradient.start.opacity(clamped > 0.02 ? (scheme == .dark ? 0.36 : 0.22) : 0),
+                    color: gradient.start.opacity(quantized > 0.02 ? (scheme == .dark ? 0.36 : 0.22) : 0),
                     radius: 3.5, y: 1
                 )
-                .animation(.easeOut(duration: 0.28), value: clamped)
+                .animation(animated ? .easeOut(duration: 0.28) : nil, value: quantized)
             Text(centerText)
                 .font(.system(size: 11.5, weight: .bold, design: .rounded))
                 .monospacedDigit()
