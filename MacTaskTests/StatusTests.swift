@@ -456,20 +456,30 @@ struct StatusTests {
 
         // 2. 填充 5 行进程后与空态高度严格一致（rowsMinHeight == 143pt），避免首帧出现 3pt 高度跳动。
         monitor.setVisible(.panel, true)
-        let fiveRows = (1...5).map { idx in
-            ProcessRow(
-                id: ProcessID(pid: Int32(100 + idx), start: 1),
-                name: "SampleApp\(idx)",
-                cpu: Double(30 - idx * 4),
-                memory: 128 * 1024 * 1024
+        var fiveRows: [ProcessRow] = []
+        let rowMemoryBytes: UInt64 = 128 * 1_048_576
+        for idx in 1...5 {
+            let pid = Int32(100 + idx)
+            let cpu = Double(30 - idx * 4)
+            fiveRows.append(
+                ProcessRow(
+                    id: ProcessID(pid: pid, start: 1),
+                    name: "SampleApp\(idx)",
+                    cpu: cpu,
+                    memory: rowMemoryBytes
+                )
             )
         }
+        let usedMemoryBytes: UInt64 = 16 * 1_073_741_824
+        let totalMemoryBytes: UInt64 = 32 * 1_073_741_824
+        let usedDiskBytes: UInt64 = 400_000_000_000
+        let totalDiskBytes: UInt64 = 1_000_000_000_000
         monitor.apply(
             Snapshot(
                 timestamp: Date(timeIntervalSince1970: 1000),
                 cpu: 22.5,
-                memory: Capacity(used: 16 * 1_073_741_824, total: 32 * 1_073_741_824),
-                disk: Capacity(used: 400_000_000_000, total: 1_000_000_000_000),
+                memory: Capacity(used: usedMemoryBytes, total: totalMemoryBytes),
+                disk: Capacity(used: usedDiskBytes, total: totalDiskBytes),
                 rows: fiveRows
             )
         )
@@ -496,7 +506,49 @@ struct StatusTests {
         let afterDeleteWatchdogHeight = controller.measuredPopoverHeight()
         #expect(abs(afterDeleteWatchdogHeight - baseHeight) <= 0.5)
 
-        // 4. 更新横幅出现（.available / .failed）及关键告警出现时，高度必须按内容动态扩张并在清除后恢复。
+        // 4. 端到端验证真实 showPopover -> 可见态自动 schedulePanelResize/repositionPanel -> 收起态变更 -> 重开即正确高度。
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        {
+            defer { controller.closePopover(restoreFocus: false) }
+            let maxAvailableHeight = max(
+                1, screen.frame.height - NSStatusBar.system.thickness - StatusBarPanelLayout.screenMargin * 2)
+            let expectedBaseFrameHeight = min(baseHeight, maxAvailableHeight)
+            let expectedExpandedFrameHeight = min(withWatchdogHeight, maxAvailableHeight)
+
+            controller.showPopover()
+            #expect(controller.isPanelShown)
+            #expect(controller.panelFrame.width == 356)
+            #expect(abs(controller.panelFrame.height - expectedBaseFrameHeight) <= 1)
+
+            // 弹窗可见时新增守护规则，应由 MenuPanel.onChange 驱动 schedulePanelResize 自动拉高窗口。
+            watchdog.addOrUpdateRule(rule)
+            try await waitUntil(timeout: .seconds(2)) {
+                abs(controller.panelFrame.height - expectedExpandedFrameHeight) <= 1
+            }
+            #expect(abs(controller.panelFrame.height - expectedExpandedFrameHeight) <= 1)
+
+            // 弹窗可见时删除守护规则，应自动收缩回初始高度。
+            watchdog.deleteRule(id: rule.id)
+            try await waitUntil(timeout: .seconds(2)) {
+                abs(controller.panelFrame.height - expectedBaseFrameHeight) <= 1
+            }
+            #expect(abs(controller.panelFrame.height - expectedBaseFrameHeight) <= 1)
+
+            // 弹窗收起期间新增守护规则，重开时必须立即按新内容高度展开，不能复用陈旧缓存高度。
+            controller.closePopover(restoreFocus: false)
+            #expect(!controller.isPanelShown)
+            watchdog.addOrUpdateRule(rule)
+            controller.showPopover()
+            #expect(controller.isPanelShown)
+            #expect(abs(controller.panelFrame.height - expectedExpandedFrameHeight) <= 1)
+            controller.closePopover(restoreFocus: false)
+            #expect(!controller.isPanelShown)
+            watchdog.deleteRule(id: rule.id)
+        }
+
+        // 5. 更新横幅出现（.available / .failed）及关键告警出现时，高度必须按内容动态扩张并在清除后恢复。
+        monitor.setVisible(.panel, true)
         await updater.checkForUpdates(userInitiated: true)
         let withUpdateHeight = controller.measuredPopoverHeight()
         #expect(withUpdateHeight >= baseHeight + 40)
@@ -535,42 +587,6 @@ struct StatusTests {
         )
         let afterClearWarningHeight = controller.measuredPopoverHeight()
         #expect(abs(afterClearWarningHeight - withLongErrorHeight) <= 0.5)
-
-        // 5. 端到端验证真实 showPopover -> 可见态自动 schedulePanelResize/repositionPanel -> 收起态变更 -> 重开即正确高度。
-        if !NSScreen.screens.isEmpty {
-            defer { controller.closePopover(restoreFocus: false) }
-            let expectedInitial = controller.measuredPopoverHeight()
-            controller.showPopover()
-            #expect(controller.isPanelShown)
-            #expect(controller.panelFrame.width == 356)
-            #expect(controller.panelFrame.height >= expectedInitial - 1 || controller.panelFrame.height > 440)
-            let initialVisibleHeight = controller.panelFrame.height
-
-            // 弹窗可见时新增守护规则，应由 MenuPanel.onChange 驱动 schedulePanelResize 自动拉高窗口。
-            watchdog.addOrUpdateRule(rule)
-            try await waitUntil(timeout: .seconds(2)) {
-                controller.panelFrame.height >= initialVisibleHeight + 30
-            }
-            let expandedVisibleHeight = controller.panelFrame.height
-            #expect(expandedVisibleHeight >= initialVisibleHeight + 30)
-
-            // 弹窗可见时删除守护规则，应自动收缩回初始高度。
-            watchdog.deleteRule(id: rule.id)
-            try await waitUntil(timeout: .seconds(2)) {
-                abs(controller.panelFrame.height - initialVisibleHeight) <= 1
-            }
-            #expect(abs(controller.panelFrame.height - initialVisibleHeight) <= 1)
-
-            // 弹窗收起期间新增守护规则，重开时必须立即按新内容高度展开，不能复用陈旧缓存高度。
-            controller.closePopover(restoreFocus: false)
-            #expect(!controller.isPanelShown)
-            watchdog.addOrUpdateRule(rule)
-            controller.showPopover()
-            #expect(controller.isPanelShown)
-            #expect(controller.panelFrame.height >= initialVisibleHeight + 30)
-            controller.closePopover(restoreFocus: false)
-            #expect(!controller.isPanelShown)
-        }
     }
 
     @Test func themeLoadLevelsPaletteAndSparklineMath() {
