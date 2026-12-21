@@ -98,6 +98,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var panelContainer: NSVisualEffectView?
     private var hostingController: PanelHostingController<MenuPanel>?
     private var lastContentHeight: CGFloat = 0
+    private var resizeScheduled = false
     private var activeAnchor: NSRect?
     private var activeScreenFrame: NSRect?
     private var activeAnchorWindow: NSWindow?
@@ -113,6 +114,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var lastScale: CGFloat = 0
 
     var isPanelShown: Bool { panel.isVisible }
+    var panelFrame: NSRect { panel.frame }
 
     init(
         monitor: Monitor,
@@ -228,13 +230,34 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         return (container, hosting)
     }
 
+    // sizingOptions = [] 禁用了 Auto Layout intrinsicContentSize（fittingSize 恒为 0），
+    // 因此通过 NSHostingController.sizeThatFits 按固定宽度直接向 SwiftUI 视图树精确测高。
+    private func measurePanelHeight(hosting: PanelHostingController<MenuPanel>) -> CGFloat {
+        let measured = hosting.sizeThatFits(
+            in: CGSize(width: Self.panelWidth, height: .greatestFiniteMagnitude)
+        ).height
+        guard measured.isFinite, measured > 0 else { return Self.minPanelHeight }
+        return max(Self.minPanelHeight, ceil(measured))
+    }
+
+    func measuredPopoverHeight() -> CGFloat {
+        let (container, hosting) = ensurePopoverContent()
+        container.layoutSubtreeIfNeeded()
+        return measurePanelHeight(hosting: hosting)
+    }
+
     private func schedulePanelResize() {
+        guard !resizeScheduled else { return }
+        resizeScheduled = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.panel.isVisible, let hosting = self.hostingController else { return }
-            let measured = hosting.view.fittingSize.height
-            guard measured > 0, abs(measured - self.lastContentHeight) > 0.5 else { return }
+            guard let self else { return }
+            self.resizeScheduled = false
+            guard self.panel.isVisible, let hosting = self.hostingController else { return }
+            self.panelContainer?.layoutSubtreeIfNeeded()
+            let measured = self.measurePanelHeight(hosting: hosting)
+            guard abs(measured - self.lastContentHeight) > 0.5 else { return }
             self.lastContentHeight = measured
-            let targetSize = NSSize(width: Self.panelWidth, height: max(Self.minPanelHeight, measured))
+            let targetSize = NSSize(width: Self.panelWidth, height: measured)
             self.repositionPanel(to: targetSize)
         }
     }
@@ -253,16 +276,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
 
-        let initialHeight: CGFloat
-        if lastContentHeight > 0 {
-            initialHeight = lastContentHeight
-        } else {
-            container.layoutSubtreeIfNeeded()
-            let measured = hosting.view.fittingSize.height
-            initialHeight = measured > 0 ? measured : 440
-            lastContentHeight = initialHeight
-        }
-        let size = NSSize(width: Self.panelWidth, height: max(Self.minPanelHeight, initialHeight))
+        container.layoutSubtreeIfNeeded()
+        let initialHeight = measurePanelHeight(hosting: hosting)
+        lastContentHeight = initialHeight
+        let size = NSSize(width: Self.panelWidth, height: initialHeight)
         let menuHeight = NSStatusBar.system.thickness
         panel.setFrame(
             StatusBarPanelLayout.frame(
@@ -274,8 +291,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         panel.orderFrontRegardless()
         panel.makeKey()
         panel.invalidateShadow()
-        // 在面板布局并显示后再激活采样订阅，避免首次冷建视图树的耗时计入首个采样周期。
+        // 在面板布局并显示后再激活采样订阅，避免首次冷建视图树的耗时计入首个采样周期；
+        // 若同步后的 panelSnapshot 带有新告警或错误文案，紧接着触发一次合并重测以同步高度。
         monitor.setVisible(.panel, true)
+        schedulePanelResize()
         if animate {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.12

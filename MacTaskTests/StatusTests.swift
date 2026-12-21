@@ -387,6 +387,192 @@ struct StatusTests {
         #expect(!controller.isPanelShown)
     }
 
+    @MainActor @Test func popoverHeightMeasurementMatchesSwiftUIContentAcrossDynamicStates() async throws {
+        final class StaticLoginService: LoginItemService, @unchecked Sendable {
+            func currentStatus() -> LoginItemStatus { .notRegistered }
+            func register() throws {}
+            func unregister() async throws {}
+            func openSystemSettings() {}
+        }
+        final class DynamicManifestTransport: UpdateTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            var mode: Result<Data, Error>
+            init(mode: Result<Data, Error>) { self.mode = mode }
+            func setMode(_ next: Result<Data, Error>) { lock.withLock { mode = next } }
+            func fetchData(from url: URL, timeout: TimeInterval) async throws -> Data {
+                try lock.withLock { try mode.get() }
+            }
+            func downloadFile(
+                from url: URL, timeout: TimeInterval, onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> URL {
+                URL(fileURLWithPath: "/tmp/unused.zip")
+            }
+        }
+
+        let fm = FileManager.default
+        let watchdogFile = fm.temporaryDirectory.appendingPathComponent(
+            "mactask-wd-panel-\(UUID().uuidString).json")
+        defer { try? fm.removeItem(at: watchdogFile) }
+
+        let monitor = Monitor(mainOcclusionGrace: .zero)
+        let watchdog = CPUWatchdogController(storageURL: watchdogFile, currentPID: 999)
+        watchdog.setMonitorPollingActive(true)
+        defer {
+            monitor.setSleeping(true)
+            watchdog.setSleeping(true)
+        }
+
+        let manifestJSON = Data(
+            """
+            {
+              "version": "9.9.9",
+              "build": "99",
+              "tag": "v9.9.9",
+              "minimumSystemVersion": "14.0",
+              "archive": {
+                "name": "MacTask-9.9.9.zip",
+                "url": "https://github.com/yuhuotech/mactask/releases/download/v9.9.9/MacTask-9.9.9.zip",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size": 1024
+              }
+            }
+            """.utf8)
+        let transport = DynamicManifestTransport(mode: .success(manifestJSON))
+        let updater = Updater(
+            currentVersion: AppVersion(major: 0, minor: 2, patch: 14),
+            sources: [
+                UpdateSource(
+                    id: "direct", displayName: "GitHub 直连", proxyPrefix: nil, checkTimeout: 5, downloadTimeout: 5)
+            ],
+            transport: transport
+        )
+        let loginItem = LoginItemManager(service: StaticLoginService(), observeAppActivation: false)
+        let controller = StatusBarController(
+            monitor: monitor, updater: updater, loginItem: loginItem, watchdog: watchdog)
+
+        // 1. sizingOptions = [] 时必须通过 sizeThatFits 得到真实完整高度（> 500pt），绝不能落回 0 或被截断的 440pt。
+        let baseHeight = controller.measuredPopoverHeight()
+        #expect(baseHeight > 500 && baseHeight < 700)
+
+        // 2. 填充 5 行进程后与空态高度严格一致（rowsMinHeight == 143pt），避免首帧出现 3pt 高度跳动。
+        monitor.setVisible(.panel, true)
+        let fiveRows = (1...5).map { idx in
+            ProcessRow(
+                id: ProcessID(pid: Int32(100 + idx), start: 1),
+                name: "SampleApp\(idx)",
+                cpu: Double(30 - idx * 4),
+                memory: 128 * 1024 * 1024
+            )
+        }
+        monitor.apply(
+            Snapshot(
+                timestamp: Date(timeIntervalSince1970: 1000),
+                cpu: 22.5,
+                memory: Capacity(used: 16 * 1_073_741_824, total: 32 * 1_073_741_824),
+                disk: Capacity(used: 400_000_000_000, total: 1_000_000_000_000),
+                rows: fiveRows
+            )
+        )
+        let withFiveRowsHeight = controller.measuredPopoverHeight()
+        #expect(abs(withFiveRowsHeight - baseHeight) <= 0.5)
+
+        // 3. 启用 CPU 守护规则后，测量高度必须随守护状态栏完整增高；删除规则后回落至基线高度。
+        let rule = CPUWatchdogRule(
+            name: "RunawayApp",
+            targetKind: .application,
+            appBundlePath: "/Applications/Runaway.app",
+            cpuThreshold: 80,
+            consecutiveChecks: 2,
+            checkIntervalSeconds: 2,
+            action: .notifyOnly,
+            cooldownSeconds: 60,
+            sendSystemNotification: false
+        )
+        watchdog.addOrUpdateRule(rule)
+        let withWatchdogHeight = controller.measuredPopoverHeight()
+        #expect(withWatchdogHeight >= baseHeight + 30)
+
+        watchdog.deleteRule(id: rule.id)
+        let afterDeleteWatchdogHeight = controller.measuredPopoverHeight()
+        #expect(abs(afterDeleteWatchdogHeight - baseHeight) <= 0.5)
+
+        // 4. 更新横幅出现（.available / .failed）及关键告警出现时，高度必须按内容动态扩张并在清除后恢复。
+        await updater.checkForUpdates(userInitiated: true)
+        let withUpdateHeight = controller.measuredPopoverHeight()
+        #expect(withUpdateHeight >= baseHeight + 40)
+
+        transport.setMode(
+            .failure(
+                NSError(
+                    domain: "UpdateTest",
+                    code: 1,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "检查更新失败：网络连接超时或镜像源响应异常，请稍后点击重试或切换网络后再次尝试检查。"
+                    ]
+                )))
+        await updater.checkForUpdates(userInitiated: true)
+        let withLongErrorHeight = controller.measuredPopoverHeight()
+        #expect(withLongErrorHeight > baseHeight + 30)
+
+        monitor.apply(
+            Snapshot(
+                timestamp: Date(timeIntervalSince1970: 1002),
+                cpu: 22.5,
+                rows: fiveRows,
+                warnings: ["系统采样接口临时受限，部分资源读数可能延迟更新"]
+            )
+        )
+        let withWarningHeight = controller.measuredPopoverHeight()
+        #expect(withWarningHeight > withLongErrorHeight + 20)
+
+        monitor.apply(
+            Snapshot(
+                timestamp: Date(timeIntervalSince1970: 1004),
+                cpu: 22.5,
+                rows: fiveRows,
+                warnings: []
+            )
+        )
+        let afterClearWarningHeight = controller.measuredPopoverHeight()
+        #expect(abs(afterClearWarningHeight - withLongErrorHeight) <= 0.5)
+
+        // 5. 端到端验证真实 showPopover -> 可见态自动 schedulePanelResize/repositionPanel -> 收起态变更 -> 重开即正确高度。
+        if !NSScreen.screens.isEmpty {
+            defer { controller.closePopover(restoreFocus: false) }
+            let expectedInitial = controller.measuredPopoverHeight()
+            controller.showPopover()
+            #expect(controller.isPanelShown)
+            #expect(controller.panelFrame.width == 356)
+            #expect(controller.panelFrame.height >= expectedInitial - 1 || controller.panelFrame.height > 440)
+            let initialVisibleHeight = controller.panelFrame.height
+
+            // 弹窗可见时新增守护规则，应由 MenuPanel.onChange 驱动 schedulePanelResize 自动拉高窗口。
+            watchdog.addOrUpdateRule(rule)
+            try await waitUntil(timeout: .seconds(2)) {
+                controller.panelFrame.height >= initialVisibleHeight + 30
+            }
+            let expandedVisibleHeight = controller.panelFrame.height
+            #expect(expandedVisibleHeight >= initialVisibleHeight + 30)
+
+            // 弹窗可见时删除守护规则，应自动收缩回初始高度。
+            watchdog.deleteRule(id: rule.id)
+            try await waitUntil(timeout: .seconds(2)) {
+                abs(controller.panelFrame.height - initialVisibleHeight) <= 1
+            }
+            #expect(abs(controller.panelFrame.height - initialVisibleHeight) <= 1)
+
+            // 弹窗收起期间新增守护规则，重开时必须立即按新内容高度展开，不能复用陈旧缓存高度。
+            controller.closePopover(restoreFocus: false)
+            #expect(!controller.isPanelShown)
+            watchdog.addOrUpdateRule(rule)
+            controller.showPopover()
+            #expect(controller.isPanelShown)
+            #expect(controller.panelFrame.height >= initialVisibleHeight + 30)
+            controller.closePopover(restoreFocus: false)
+            #expect(!controller.isPanelShown)
+        }
+    }
+
     @Test func themeLoadLevelsPaletteAndSparklineMath() {
         // LoadLevel threshold classification for resource ratio and per-process CPU.
         #expect(LoadLevel.forRatio(nil) == .normal)

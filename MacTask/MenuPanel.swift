@@ -7,7 +7,8 @@ private enum MenuTopMode: String, CaseIterable {
 }
 
 private enum UpdateBannerLayoutKind: Equatable {
-    case idle, checking, upToDate, available, downloading, verifying, installing, failed
+    case idle, checking, upToDate, available, downloading, verifying, installing
+    case failed(String)
 
     init(_ state: Updater.State) {
         switch state {
@@ -18,7 +19,7 @@ private enum UpdateBannerLayoutKind: Equatable {
         case .downloading: self = .downloading
         case .verifying: self = .verifying
         case .installing: self = .installing
-        case .failed: self = .failed
+        case .failed(let message): self = .failed(message)
         }
     }
 }
@@ -60,7 +61,7 @@ struct MenuPanel: View {
                 MenuEnergyDualCard(monitor: monitor, onOpenMain: onOpenMain)
             }
             .fixedSize(horizontal: false, vertical: true)
-            MenuTopProcessesSection(monitor: monitor, onOpenMain: onOpenMain)
+            MenuTopProcessesSection(monitor: monitor, onOpenMain: onOpenMain, onLayoutNeeded: onLayoutNeeded)
             if let watchdog, showWatchdog {
                 watchdogStrip(watchdog: watchdog)
             }
@@ -302,8 +303,12 @@ private struct MenuEnergyDualCard: View {
 }
 
 private struct MenuTopProcessesSection: View {
+    // 5 行进程槽位（每行 27pt）+ 4 个 2pt 间距 = 143pt，保持空态与满行同高避免首帧高度跳动。
+    private static let rowsMinHeight: CGFloat = 143
+
     let monitor: Monitor
     let onOpenMain: () -> Void
+    var onLayoutNeeded: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
     @State private var topMode: MenuTopMode = .cpu
@@ -359,7 +364,7 @@ private struct MenuTopProcessesSection: View {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
+                        .frame(maxWidth: .infinity, minHeight: Self.rowsMinHeight, alignment: .center)
                 } else if rows.isEmpty {
                     HStack(spacing: 6) {
                         if snapshot.cpu == nil {
@@ -369,7 +374,7 @@ private struct MenuTopProcessesSection: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 132, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: Self.rowsMinHeight, alignment: .center)
                 } else {
                     // 按固定槽位索引就地更新前 5 行，避免进程名次波动时反复销毁重建 Button/HoverResponder/Meter 视图节点。
                     ForEach(0..<rows.count, id: \.self) { index in
@@ -381,9 +386,10 @@ private struct MenuTopProcessesSection: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: Self.rowsMinHeight, alignment: .topLeading)
         }
         .popoverSectionStyle(padding: 10)
+        .onChange(of: snapshot.processError) { _, _ in onLayoutNeeded?() }
     }
 }
 
