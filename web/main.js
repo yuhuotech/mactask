@@ -1,8 +1,8 @@
 import {
-  DEFAULT_RELEASE,
   DOWNLOAD_MIRRORS,
-  GITHUB_RELEASES_API,
+  EMPTY_RELEASE,
   ICON_THEMES,
+  RELEASE_FETCH_ENDPOINTS,
   applyMemoryReclaim,
   buildSmoothPath,
   clamp,
@@ -11,10 +11,12 @@ import {
   formatPower,
   formatRuntime,
   formatSpeed,
-  parseGithubRelease,
+  parseReleasePayload,
   resolveDownloadUrl,
   stepTelemetry,
 } from "./lib/mactask-site.js";
+
+const RELEASE_CACHE_KEY = "mactask-web-latest-release-v1";
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 21;
 const MINI_RING_CIRCUMFERENCE = 2 * Math.PI * 7.6;
@@ -28,8 +30,19 @@ const SECTION_LABELS = {
   watchdog: "CPU 守护规则",
 };
 
+function loadCachedRelease() {
+  try {
+    const raw = localStorage.getItem(RELEASE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = parseReleasePayload(JSON.parse(raw), false);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 const appState = {
-  release: { ...DEFAULT_RELEASE },
+  release: loadCachedRelease() || { ...EMPTY_RELEASE },
   mirrorId: "github",
   iconThemeId: "slate",
   popoverMode: "cpu",
@@ -754,15 +767,16 @@ function renderIconGallery() {
 // Release download links & mirror switcher
 function renderDownloadSection() {
   const rel = appState.release;
-  const dmgHref = resolveDownloadUrl(rel.dmgUrl, appState.mirrorId);
-  const zipHref = resolveDownloadUrl(rel.zipUrl, appState.mirrorId);
+  const hasVersion = Boolean(rel.tag);
+  const dmgHref = hasVersion ? resolveDownloadUrl(rel.dmgUrl, appState.mirrorId) : rel.releaseUrl;
+  const zipHref = hasVersion ? resolveDownloadUrl(rel.zipUrl, appState.mirrorId) : rel.releaseUrl;
   const activeMirror = DOWNLOAD_MIRRORS.find((m) => m.id === appState.mirrorId) || DOWNLOAD_MIRRORS[0];
 
   for (const tagNode of document.querySelectorAll(".js-version-tag")) {
-    tagNode.textContent = rel.tag;
+    tagNode.textContent = rel.tag || "最新版";
   }
   for (const labelNode of document.querySelectorAll(".js-dmg-btn-label")) {
-    labelNode.textContent = `下载 MacTask ${rel.tag}`;
+    labelNode.textContent = rel.tag ? `下载 MacTask ${rel.tag}` : "下载 MacTask 最新版";
   }
   for (const link of document.querySelectorAll(".js-dmg-link")) {
     link.setAttribute("href", dmgHref);
@@ -777,7 +791,11 @@ function renderDownloadSection() {
   const dmgText = document.getElementById("download-dmg-text");
   const zipText = document.getElementById("download-zip-text");
   if (dmgText) {
-    dmgText.textContent = rel.dmgSize ? `下载 DMG（${formatBytes(rel.dmgSize)}）` : `下载 ${rel.dmgName}`;
+    dmgText.textContent = rel.dmgSize
+      ? `下载 DMG（${formatBytes(rel.dmgSize)}）`
+      : hasVersion
+        ? `下载 ${rel.dmgName}`
+        : "前往下载最新 DMG";
   }
   if (zipText) {
     zipText.textContent = rel.zipSize ? `下载 ZIP（${formatBytes(rel.zipSize)}）` : "下载 ZIP 压缩包";
@@ -785,7 +803,13 @@ function renderDownloadSection() {
 
   const dateNode = document.getElementById("release-date-text");
   if (dateNode) {
-    dateNode.textContent = `发布日期：${rel.publishedAt}${rel.isLive ? "（实时同步）" : ""}`;
+    if (rel.publishedAt) {
+      dateNode.textContent = `发布日期：${rel.publishedAt}${rel.isLive ? "（实时同步）" : ""}`;
+    } else if (rel.tag) {
+      dateNode.textContent = `当前版本：${rel.tag}`;
+    } else {
+      dateNode.textContent = "自动同步 GitHub 最新正式版";
+    }
   }
   const mirrorHint = document.getElementById("release-mirror-hint");
   if (mirrorHint) {
@@ -813,20 +837,32 @@ function renderDownloadSection() {
 }
 
 async function fetchLatestRelease() {
-  try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(GITHUB_RELEASES_API, {
-      headers: { Accept: "application/vnd.github+json" },
-      signal: controller.signal,
-    });
-    window.clearTimeout(timer);
-    if (!res.ok) return;
-    const payload = await res.json();
-    appState.release = parseGithubRelease(payload);
-    renderDownloadSection();
-  } catch {
-    // 网络受限时保留内置默认 Release 直链
+  for (const endpoint of RELEASE_FETCH_ENDPOINTS) {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(endpoint.url, {
+        headers: endpoint.headers,
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      if (!res.ok) continue;
+      const payload = await res.json();
+      const parsed = parseReleasePayload(payload, endpoint.live);
+      if (!parsed) continue;
+      appState.release = parsed;
+      renderDownloadSection();
+      if (endpoint.live) {
+        try {
+          localStorage.setItem(RELEASE_CACHE_KEY, JSON.stringify(parsed));
+        } catch {
+          // 隐私模式可能禁用 localStorage
+        }
+      }
+      return;
+    } catch {
+      // 顺位切换下一个实时或兜底数据源
+    }
   }
 }
 

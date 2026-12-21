@@ -8,3 +8,4 @@ xcuserdata/
 __pycache__/
 *.pyc
 .vercel/
+web/version.json

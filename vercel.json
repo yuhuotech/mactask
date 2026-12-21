@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "installCommand": "",
-  "buildCommand": "",
+  "buildCommand": "node scripts/sync-web-version.mjs",
   "outputDirectory": "web",
   "cleanUrls": true,
   "trailingSlash": false,

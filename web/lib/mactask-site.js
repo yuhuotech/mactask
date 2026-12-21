@@ -4,20 +4,43 @@ export const REPO_SLUG = "yuhuotech/mactask";
 export const GITHUB_REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${REPO_SLUG}/releases/latest`;
 export const GITHUB_RELEASES_PAGE = `${GITHUB_REPO_URL}/releases/latest`;
+export const LATEST_MANIFEST_URL = `${GITHUB_REPO_URL}/releases/latest/download/latest.json`;
 
-export const DEFAULT_RELEASE = Object.freeze({
-  tag: "v0.2.14",
-  version: "0.2.14",
-  publishedAt: "2026-12-21",
-  dmgName: "MacTask-universal-0.2.14.dmg",
-  dmgUrl: `${GITHUB_REPO_URL}/releases/download/v0.2.14/MacTask-universal-0.2.14.dmg`,
+// 不写死具体版本号；未拉取到前默认指向 GitHub Releases 最新页，避免版本滞后或遗忘更新。
+export const EMPTY_RELEASE = Object.freeze({
+  tag: null,
+  version: null,
+  publishedAt: null,
+  dmgName: "MacTask.dmg",
+  dmgUrl: GITHUB_RELEASES_PAGE,
   dmgSize: null,
-  zipName: "MacTask-universal-0.2.14.zip",
-  zipUrl: `${GITHUB_REPO_URL}/releases/download/v0.2.14/MacTask-universal-0.2.14.zip`,
+  zipName: "MacTask.zip",
+  zipUrl: GITHUB_RELEASES_PAGE,
   zipSize: null,
   releaseUrl: GITHUB_RELEASES_PAGE,
   isLive: false,
 });
+
+// 运行期多源自动探测顺序：Vercel 边缘缓存接口 -> GitHub API -> 国内加速 latest.json -> 构建期 Info.plist 兜底
+export const RELEASE_FETCH_ENDPOINTS = Object.freeze([
+  Object.freeze({ url: "/api/latest-release", headers: { Accept: "application/json" }, live: true }),
+  Object.freeze({
+    url: GITHUB_RELEASES_API,
+    headers: { Accept: "application/vnd.github+json" },
+    live: true,
+  }),
+  Object.freeze({
+    url: `https://gh-proxy.com/${LATEST_MANIFEST_URL}`,
+    headers: { Accept: "application/json" },
+    live: true,
+  }),
+  Object.freeze({
+    url: `https://ghfast.top/${LATEST_MANIFEST_URL}`,
+    headers: { Accept: "application/json" },
+    live: true,
+  }),
+  Object.freeze({ url: "./version.json", headers: { Accept: "application/json" }, live: false }),
+]);
 
 // 与 MacTask/Updater.swift 内置下载源保持一致
 export const DOWNLOAD_MIRRORS = Object.freeze([
@@ -111,19 +134,19 @@ export function resolveDownloadUrl(rawUrl, mirrorId = "github") {
 }
 
 export function formatDateISO(rawDate) {
-  if (typeof rawDate !== "string" || rawDate.length < 10) return DEFAULT_RELEASE.publishedAt;
+  if (typeof rawDate !== "string" || rawDate.length < 10) return null;
   const matched = rawDate.match(/^(\d{4}-\d{2}-\d{2})/);
-  return matched ? matched[1] : DEFAULT_RELEASE.publishedAt;
+  return matched ? matched[1] : null;
 }
 
 export function parseGithubRelease(payload) {
   if (!payload || typeof payload !== "object") {
-    return { ...DEFAULT_RELEASE };
+    return null;
   }
   const tag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : "";
   const version = normalizeVersion(tag);
   if (!version) {
-    return { ...DEFAULT_RELEASE };
+    return null;
   }
 
   const assets = Array.isArray(payload.assets) ? payload.assets : [];
@@ -142,7 +165,7 @@ export function parseGithubRelease(payload) {
       isTrustedReleaseAssetUrl(item.browser_download_url)
   );
 
-  const canonicalTag = tag.startsWith("v") ? tag : `v${version}`;
+  const canonicalTag = `v${version}`;
   const fallbackDmgName = `MacTask-universal-${version}.dmg`;
   const fallbackZipName = `MacTask-universal-${version}.zip`;
 
@@ -166,6 +189,89 @@ export function parseGithubRelease(payload) {
         : `${GITHUB_REPO_URL}/releases/tag/${canonicalTag}`,
     isLive: true,
   };
+}
+
+export function parseLatestManifest(payload, isLive = true) {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  const version = normalizeVersion(payload.version ?? payload.tag);
+  if (!version) {
+    return null;
+  }
+  const canonicalTag = `v${version}`;
+  const archive = payload.archive && typeof payload.archive === "object" ? payload.archive : null;
+  const fallbackDmgName = `MacTask-universal-${version}.dmg`;
+  const fallbackZipName = `MacTask-universal-${version}.zip`;
+  const zipUrl =
+    archive && isTrustedReleaseAssetUrl(archive.url)
+      ? archive.url
+      : `${GITHUB_REPO_URL}/releases/download/${canonicalTag}/${fallbackZipName}`;
+  const zipName =
+    archive && typeof archive.name === "string" && archive.name.endsWith(".zip")
+      ? archive.name
+      : fallbackZipName;
+  const zipSize =
+    archive && Number.isFinite(archive.size) && archive.size > 0 ? archive.size : null;
+
+  return {
+    tag: canonicalTag,
+    version,
+    publishedAt: formatDateISO(payload.publishedAt),
+    dmgName: fallbackDmgName,
+    dmgUrl: `${GITHUB_REPO_URL}/releases/download/${canonicalTag}/${fallbackDmgName}`,
+    dmgSize: null,
+    zipName,
+    zipUrl,
+    zipSize,
+    releaseUrl:
+      typeof payload.releaseURL === "string" && payload.releaseURL.startsWith(GITHUB_REPO_URL)
+        ? payload.releaseURL
+        : `${GITHUB_REPO_URL}/releases/tag/${canonicalTag}`,
+    isLive: isLive && payload.source !== "info-plist",
+  };
+}
+
+// 统一解析 GitHub Releases API、/api/latest-release、latest.json 与构建期 version.json
+export function parseReleasePayload(payload, isLive = true) {
+  if (!payload || typeof payload !== "object") return null;
+  if (typeof payload.tag_name === "string") {
+    return parseGithubRelease(payload);
+  }
+  if (typeof payload.dmgUrl === "string" && typeof payload.version === "string") {
+    const version = normalizeVersion(payload.version);
+    if (!version) return null;
+    const canonicalTag = `v${version}`;
+    const fallbackDmgName = `MacTask-universal-${version}.dmg`;
+    const fallbackZipName = `MacTask-universal-${version}.zip`;
+    return {
+      tag: canonicalTag,
+      version,
+      publishedAt: formatDateISO(payload.publishedAt),
+      dmgName:
+        typeof payload.dmgName === "string" && payload.dmgName.endsWith(".dmg")
+          ? payload.dmgName
+          : fallbackDmgName,
+      dmgUrl: isTrustedReleaseAssetUrl(payload.dmgUrl)
+        ? payload.dmgUrl
+        : `${GITHUB_REPO_URL}/releases/download/${canonicalTag}/${fallbackDmgName}`,
+      dmgSize: Number.isFinite(payload.dmgSize) && payload.dmgSize > 0 ? payload.dmgSize : null,
+      zipName:
+        typeof payload.zipName === "string" && payload.zipName.endsWith(".zip")
+          ? payload.zipName
+          : fallbackZipName,
+      zipUrl: isTrustedReleaseAssetUrl(payload.zipUrl)
+        ? payload.zipUrl
+        : `${GITHUB_REPO_URL}/releases/download/${canonicalTag}/${fallbackZipName}`,
+      zipSize: Number.isFinite(payload.zipSize) && payload.zipSize > 0 ? payload.zipSize : null,
+      releaseUrl:
+        typeof payload.releaseUrl === "string" && payload.releaseUrl.startsWith(GITHUB_REPO_URL)
+          ? payload.releaseUrl
+          : `${GITHUB_REPO_URL}/releases/tag/${canonicalTag}`,
+      isLive,
+    };
+  }
+  return parseLatestManifest(payload, isLive);
 }
 
 export function formatBytes(bytes) {

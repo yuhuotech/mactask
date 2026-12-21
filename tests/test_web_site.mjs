@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { buildVersionFallback, extractPlistValue } from "../scripts/sync-web-version.mjs";
 import {
-  DEFAULT_RELEASE,
   DOWNLOAD_MIRRORS,
+  EMPTY_RELEASE,
   GITHUB_RELEASES_PAGE,
   ICON_THEMES,
+  RELEASE_FETCH_ENDPOINTS,
   applyMemoryReclaim,
   buildSmoothPath,
   clamp,
@@ -21,9 +25,14 @@ import {
   isTrustedReleaseAssetUrl,
   normalizeVersion,
   parseGithubRelease,
+  parseLatestManifest,
+  parseReleasePayload,
   resolveDownloadUrl,
   stepTelemetry,
 } from "../web/lib/mactask-site.js";
+
+const require = createRequire(import.meta.url);
+const latestReleaseApi = require("../api/latest-release.js");
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -38,11 +47,21 @@ test("normalizeVersion validates semver strings and strips v prefix", () => {
 });
 
 test("isTrustedReleaseAssetUrl and resolveDownloadUrl enforce repo boundary and mirrors", () => {
-  const valid = "https://github.com/yuhuotech/mactask/releases/download/v0.2.14/MacTask-universal-0.2.14.dmg";
+  const valid =
+    "https://github.com/yuhuotech/mactask/releases/download/v0.2.14/MacTask-universal-0.2.14.dmg";
   assert.equal(isTrustedReleaseAssetUrl(valid), true);
-  assert.equal(isTrustedReleaseAssetUrl("http://github.com/yuhuotech/mactask/releases/download/v0.2.14/a.dmg"), false);
-  assert.equal(isTrustedReleaseAssetUrl("https://evil.example/yuhuotech/mactask/releases/download/v0.2.14/a.dmg"), false);
-  assert.equal(isTrustedReleaseAssetUrl("https://github.com/other/repo/releases/download/v1.0.0/a.dmg"), false);
+  assert.equal(
+    isTrustedReleaseAssetUrl("http://github.com/yuhuotech/mactask/releases/download/v0.2.14/a.dmg"),
+    false
+  );
+  assert.equal(
+    isTrustedReleaseAssetUrl("https://evil.example/yuhuotech/mactask/releases/download/v0.2.14/a.dmg"),
+    false
+  );
+  assert.equal(
+    isTrustedReleaseAssetUrl("https://github.com/other/repo/releases/download/v1.0.0/a.dmg"),
+    false
+  );
   assert.equal(isTrustedReleaseAssetUrl("not-a-url"), false);
   assert.equal(isTrustedReleaseAssetUrl(""), false);
 
@@ -53,13 +72,18 @@ test("isTrustedReleaseAssetUrl and resolveDownloadUrl enforce repo boundary and 
   assert.equal(resolveDownloadUrl(valid, "unknown-mirror"), valid);
   assert.equal(resolveDownloadUrl("https://evil.example/a.dmg", "gh-proxy"), GITHUB_RELEASES_PAGE);
   assert.equal(DOWNLOAD_MIRRORS.length, 4);
+  assert.equal(EMPTY_RELEASE.tag, null);
+  assert.equal(RELEASE_FETCH_ENDPOINTS[0].url, "/api/latest-release");
 });
 
-test("parseGithubRelease parses valid payload, rejects untrusted assets, and falls back cleanly", () => {
-  assert.deepEqual(parseGithubRelease(null), DEFAULT_RELEASE);
-  assert.deepEqual(parseGithubRelease({ tag_name: "invalid" }), DEFAULT_RELEASE);
+test("parseGithubRelease, parseLatestManifest, and parseReleasePayload handle all schemas safely", () => {
+  assert.equal(parseGithubRelease(null), null);
+  assert.equal(parseGithubRelease({ tag_name: "invalid" }), null);
+  assert.equal(parseLatestManifest(null), null);
+  assert.equal(parseLatestManifest({ version: "bad" }), null);
+  assert.equal(parseReleasePayload(null), null);
 
-  const live = parseGithubRelease({
+  const live = parseReleasePayload({
     tag_name: "v0.3.0",
     published_at: "2026-12-22T09:30:00Z",
     html_url: "https://github.com/yuhuotech/mactask/releases/tag/v0.3.0",
@@ -67,12 +91,14 @@ test("parseGithubRelease parses valid payload, rejects untrusted assets, and fal
       {
         name: "MacTask-universal-0.3.0.dmg",
         size: 5_400_000,
-        browser_download_url: "https://github.com/yuhuotech/mactask/releases/download/v0.3.0/MacTask-universal-0.3.0.dmg",
+        browser_download_url:
+          "https://github.com/yuhuotech/mactask/releases/download/v0.3.0/MacTask-universal-0.3.0.dmg",
       },
       {
         name: "MacTask-universal-0.3.0.zip",
         size: 4_800_000,
-        browser_download_url: "https://github.com/yuhuotech/mactask/releases/download/v0.3.0/MacTask-universal-0.3.0.zip",
+        browser_download_url:
+          "https://github.com/yuhuotech/mactask/releases/download/v0.3.0/MacTask-universal-0.3.0.zip",
       },
     ],
   });
@@ -88,20 +114,89 @@ test("parseGithubRelease parses valid payload, rejects untrusted assets, and fal
     tag_name: "0.4.1",
     published_at: "malformed",
     html_url: "https://evil.example/phish",
-    assets: [
-      { name: "evil.dmg", size: -1, browser_download_url: "https://evil.example/evil.dmg" },
-    ],
+    assets: [{ name: "evil.dmg", size: -1, browser_download_url: "https://evil.example/evil.dmg" }],
   });
   assert.equal(fallbackAssets.tag, "v0.4.1");
-  assert.equal(fallbackAssets.publishedAt, DEFAULT_RELEASE.publishedAt);
-  assert.equal(fallbackAssets.dmgUrl, "https://github.com/yuhuotech/mactask/releases/download/v0.4.1/MacTask-universal-0.4.1.dmg");
+  assert.equal(fallbackAssets.publishedAt, null);
+  assert.equal(
+    fallbackAssets.dmgUrl,
+    "https://github.com/yuhuotech/mactask/releases/download/v0.4.1/MacTask-universal-0.4.1.dmg"
+  );
   assert.equal(fallbackAssets.dmgSize, null);
   assert.equal(fallbackAssets.releaseUrl, "https://github.com/yuhuotech/mactask/releases/tag/v0.4.1");
+
+  // latest.json manifest schema (as generated by scripts/generate-manifest.py)
+  const manifestParsed = parseReleasePayload({
+    version: "0.5.2",
+    tag: "v0.5.2",
+    publishedAt: "2026-12-25T11:00:00Z",
+    archive: {
+      name: "MacTask-universal-0.5.2.zip",
+      url: "https://github.com/yuhuotech/mactask/releases/download/v0.5.2/MacTask-universal-0.5.2.zip",
+      size: 4_682_368,
+    },
+    releaseURL: "https://github.com/yuhuotech/mactask/releases/tag/v0.5.2",
+  });
+  assert.equal(manifestParsed.tag, "v0.5.2");
+  assert.equal(manifestParsed.zipSize, 4_682_368);
+  assert.equal(manifestParsed.publishedAt, "2026-12-25");
+  assert.equal(manifestParsed.isLive, true);
+
+  // info-plist fallback manifest marks isLive = false and rejects untrusted archive URL
+  const plistParsed = parseLatestManifest({
+    version: "0.6.0",
+    archive: { name: "bad.exe", url: "https://evil.example/bad.zip", size: 0 },
+    releaseURL: "https://evil.example/x",
+    source: "info-plist",
+  });
+  assert.equal(plistParsed.isLive, false);
+  assert.equal(plistParsed.zipName, "MacTask-universal-0.6.0.zip");
+  assert.equal(
+    plistParsed.zipUrl,
+    "https://github.com/yuhuotech/mactask/releases/download/v0.6.0/MacTask-universal-0.6.0.zip"
+  );
+  assert.equal(plistParsed.releaseUrl, "https://github.com/yuhuotech/mactask/releases/tag/v0.6.0");
+
+  // Normalized /api/latest-release schema
+  const normalized = parseReleasePayload(
+    {
+      version: "0.7.0",
+      publishedAt: "2027-01-01",
+      dmgName: "MacTask-universal-0.7.0.dmg",
+      dmgUrl: "https://github.com/yuhuotech/mactask/releases/download/v0.7.0/MacTask-universal-0.7.0.dmg",
+      dmgSize: 5_100_000,
+      zipName: "MacTask-universal-0.7.0.zip",
+      zipUrl: "https://github.com/yuhuotech/mactask/releases/download/v0.7.0/MacTask-universal-0.7.0.zip",
+      zipSize: 4_500_000,
+      releaseUrl: "https://github.com/yuhuotech/mactask/releases/tag/v0.7.0",
+    },
+    true
+  );
+  assert.equal(normalized.tag, "v0.7.0");
+  assert.equal(normalized.dmgSize, 5_100_000);
+  assert.equal(normalized.zipSize, 4_500_000);
+
+  // Normalized payload with bad version returns null; untrusted urls get sanitized
+  assert.equal(parseReleasePayload({ version: "bad", dmgUrl: "https://github.com/x" }), null);
+  const sanitized = parseReleasePayload({
+    version: "0.7.1",
+    dmgName: "bad",
+    dmgUrl: "https://evil.example/x.dmg",
+    dmgSize: -1,
+    zipName: "bad",
+    zipUrl: "https://evil.example/x.zip",
+    zipSize: 0,
+    releaseUrl: "https://evil.example",
+  });
+  assert.equal(sanitized.dmgName, "MacTask-universal-0.7.1.dmg");
+  assert.equal(sanitized.zipName, "MacTask-universal-0.7.1.zip");
+  assert.equal(sanitized.releaseUrl, "https://github.com/yuhuotech/mactask/releases/tag/v0.7.1");
 });
 
 test("formatters cover all units and boundary values", () => {
   assert.equal(formatDateISO("2026-12-21T10:00:00Z"), "2026-12-21");
-  assert.equal(formatDateISO("short"), DEFAULT_RELEASE.publishedAt);
+  assert.equal(formatDateISO("short"), null);
+  assert.equal(formatDateISO("not-a-date-string"), null);
 
   assert.equal(formatBytes(-1), "—");
   assert.equal(formatBytes(0), "0 B");
@@ -163,25 +258,125 @@ test("telemetry simulator and memory reclaim stay within realistic bounds", () =
   assert.ok(reclaimed.memoryUsedGB < stepped.memoryUsedGB);
   assert.ok(reclaimed.memoryReclaimDeltaGB >= 1.2);
 
-  // Near lower bound floor yields null delta cleanly
   const floorState = { ...initial, memoryUsedGB: 12.4 };
   const reclaimedFloor = applyMemoryReclaim(floorState, () => 0.5);
   assert.equal(reclaimedFloor.memoryUsedGB, 12.4);
   assert.equal(reclaimedFloor.memoryReclaimDeltaGB, null);
 });
 
-test("Vercel configs and static web assets are valid and consistent", () => {
+test("sync-web-version script reads real Info.plist and rejects malformed plist", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mactask-ver-"));
+  try {
+    const outFile = path.join(tmpDir, "version.json");
+    const realPlist = path.join(repoRoot, "scripts", "Info.plist");
+    const synced = buildVersionFallback(realPlist, outFile);
+    assert.ok(synced);
+    assert.match(synced.version, /^\d+\.\d+\.\d+$/);
+    assert.equal(synced.tag, `v${synced.version}`);
+    assert.equal(synced.source, "info-plist");
+    assert.ok(fs.existsSync(outFile));
+
+    // Missing plist returns null cleanly
+    assert.equal(buildVersionFallback(path.join(tmpDir, "missing.plist"), outFile), null);
+    assert.equal(extractPlistValue("<dict></dict>", "CFBundleShortVersionString"), null);
+
+    // Invalid version throws fast
+    const badPlist = path.join(tmpDir, "bad.plist");
+    fs.writeFileSync(badPlist, "<key>CFBundleShortVersionString</key><string>bad</string>");
+    assert.throws(() => buildVersionFallback(badPlist, outFile), /Invalid CFBundleShortVersionString/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Vercel /api/latest-release resolves GitHub API, falls back to latest.json, and sets edge cache headers", async () => {
+  const fromApi = await latestReleaseApi.resolveLatestRelease(async (url) => {
+    if (url.includes("api.github.com")) {
+      return {
+        tag_name: "v0.9.1",
+        published_at: "2027-02-02T00:00:00Z",
+        html_url: "https://github.com/yuhuotech/mactask/releases/tag/v0.9.1",
+        assets: [
+          {
+            name: "MacTask-universal-0.9.1.dmg",
+            size: 5_200_000,
+            browser_download_url:
+              "https://github.com/yuhuotech/mactask/releases/download/v0.9.1/MacTask-universal-0.9.1.dmg",
+          },
+        ],
+      };
+    }
+    return null;
+  });
+  assert.equal(fromApi.tag, "v0.9.1");
+  assert.equal(fromApi.dmgSize, 5_200_000);
+  assert.equal(fromApi.source, "github-api");
+
+  // When GitHub API fails (e.g. rate limit), seamlessly falls back to latest.json manifest
+  const fromManifest = await latestReleaseApi.resolveLatestRelease(async (url) => {
+    if (url.includes("latest.json")) {
+      return {
+        version: "0.9.2",
+        publishedAt: "2027-02-03T10:00:00Z",
+        archive: {
+          name: "MacTask-universal-0.9.2.zip",
+          url: "https://github.com/yuhuotech/mactask/releases/download/v0.9.2/MacTask-universal-0.9.2.zip",
+          size: 4_700_000,
+        },
+        releaseURL: "https://github.com/yuhuotech/mactask/releases/tag/v0.9.2",
+      };
+    }
+    return null;
+  });
+  assert.equal(fromManifest.tag, "v0.9.2");
+  assert.equal(fromManifest.zipSize, 4_700_000);
+  assert.equal(fromManifest.source, "latest-manifest");
+
+  // Both fail -> null
+  assert.equal(await latestReleaseApi.resolveLatestRelease(async () => null), null);
+  assert.equal(latestReleaseApi.normalizeFromGithubApi({ tag_name: "invalid" }), null);
+  assert.equal(latestReleaseApi.normalizeFromManifest({ version: "invalid" }), null);
+
+  // Verify live HTTP handler contract (edge cache headers + 200 JSON)
+  const headers = {};
+  let statusCode = 0;
+  let body = null;
+  const mockRes = {
+    setHeader(k, v) {
+      headers[k] = v;
+    },
+    status(code) {
+      statusCode = code;
+      return {
+        json(payload) {
+          body = payload;
+        },
+      };
+    },
+  };
+  await latestReleaseApi({}, mockRes);
+  assert.equal(statusCode, 200);
+  assert.match(headers["Cache-Control"], /s-maxage=300/);
+  assert.match(body.tag, /^v\d+\.\d+\.\d+$/);
+});
+
+test("Vercel configs, static web assets, and no hardcoded version strings", () => {
   const rootVercel = JSON.parse(fs.readFileSync(path.join(repoRoot, "vercel.json"), "utf8"));
   const webVercel = JSON.parse(fs.readFileSync(path.join(repoRoot, "web/vercel.json"), "utf8"));
   assert.equal(rootVercel.outputDirectory, "web");
+  assert.equal(rootVercel.buildCommand, "node scripts/sync-web-version.mjs");
   assert.equal(rootVercel.cleanUrls, true);
   assert.equal(webVercel.cleanUrls, true);
+
+  const html = fs.readFileSync(path.join(repoRoot, "web/index.html"), "utf8");
+  const lib = fs.readFileSync(path.join(repoRoot, "web/lib/mactask-site.js"), "utf8");
+  assert.equal(/v0\.2\.\d+/.test(html), false, "web/index.html must not hardcode a release version");
+  assert.equal(/v0\.2\.\d+/.test(lib), false, "web/lib/mactask-site.js must not hardcode a release version");
 
   for (const theme of ICON_THEMES) {
     const absIcon = path.join(repoRoot, "web", theme.iconSrc.replace(/^\.\//, ""));
     assert.ok(fs.existsSync(absIcon), `Missing icon asset: ${absIcon}`);
   }
-  assert.ok(fs.existsSync(path.join(repoRoot, "web/index.html")));
-  assert.ok(fs.existsSync(path.join(repoRoot, "web/styles.css")));
-  assert.ok(fs.existsSync(path.join(repoRoot, "web/main.js")));
+  assert.ok(fs.existsSync(path.join(repoRoot, "api/latest-release.js")));
+  assert.ok(fs.existsSync(path.join(repoRoot, "scripts/sync-web-version.mjs")));
 });
