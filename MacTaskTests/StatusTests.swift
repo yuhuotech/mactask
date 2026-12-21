@@ -453,6 +453,7 @@ struct StatusTests {
         // 1. sizingOptions = [] 时必须通过 sizeThatFits 得到真实完整高度（> 500pt），绝不能落回 0 或被截断的 440pt。
         let baseHeight = controller.measuredPopoverHeight()
         #expect(baseHeight > 500 && baseHeight < 700)
+        await Task.yield()
 
         // 2. 填充 5 行进程后与空态高度严格一致（rowsMinHeight == 143pt），避免首帧出现 3pt 高度跳动。
         monitor.setVisible(.panel, true)
@@ -485,6 +486,7 @@ struct StatusTests {
         )
         let withFiveRowsHeight = controller.measuredPopoverHeight()
         #expect(abs(withFiveRowsHeight - baseHeight) <= 0.5)
+        await Task.yield()
 
         // 3. 启用 CPU 守护规则后，测量高度必须随守护状态栏完整增高；删除规则后回落至基线高度。
         let rule = CPUWatchdogRule(
@@ -505,6 +507,7 @@ struct StatusTests {
         watchdog.deleteRule(id: rule.id)
         let afterDeleteWatchdogHeight = controller.measuredPopoverHeight()
         #expect(abs(afterDeleteWatchdogHeight - baseHeight) <= 0.5)
+        await Task.yield()
 
         // 4. 端到端验证真实 showPopover -> 可见态自动 schedulePanelResize/repositionPanel -> 收起态变更 -> 重开即正确高度。
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
@@ -574,6 +577,7 @@ struct StatusTests {
                 warnings: ["系统采样接口临时受限，部分资源读数可能延迟更新"]
             )
         )
+        await Task.yield()
         let withWarningHeight = controller.measuredPopoverHeight()
         #expect(withWarningHeight > withLongErrorHeight + 20)
 
@@ -585,6 +589,7 @@ struct StatusTests {
                 warnings: []
             )
         )
+        await Task.yield()
         let afterClearWarningHeight = controller.measuredPopoverHeight()
         #expect(abs(afterClearWarningHeight - withLongErrorHeight) <= 0.5)
     }

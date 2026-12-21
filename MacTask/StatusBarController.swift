@@ -231,8 +231,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     // sizingOptions = [] 禁用了 Auto Layout intrinsicContentSize（fittingSize 恒为 0），
-    // 因此通过 NSHostingController.sizeThatFits 按固定宽度直接向 SwiftUI 视图树精确测高。
-    private func measurePanelHeight(hosting: PanelHostingController<MenuPanel>) -> CGFloat {
+    // 且在 macOS 15 上 @Observable 同步变更不会立即标脏 needsLayout；
+    // 先显式标脏并驱动子树布局刷新 SwiftUI 视图树，再按固定宽度通过 sizeThatFits 精确测高。
+    private func measurePanelHeight(
+        container: NSVisualEffectView,
+        hosting: PanelHostingController<MenuPanel>
+    ) -> CGFloat {
+        container.needsLayout = true
+        hosting.view.needsLayout = true
+        container.layoutSubtreeIfNeeded()
         let measured = hosting.sizeThatFits(
             in: CGSize(width: Self.panelWidth, height: .greatestFiniteMagnitude)
         ).height
@@ -242,8 +249,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     func measuredPopoverHeight() -> CGFloat {
         let (container, hosting) = ensurePopoverContent()
-        container.layoutSubtreeIfNeeded()
-        return measurePanelHeight(hosting: hosting)
+        return measurePanelHeight(container: container, hosting: hosting)
     }
 
     private func schedulePanelResize() {
@@ -252,9 +258,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.resizeScheduled = false
-            guard self.panel.isVisible, let hosting = self.hostingController else { return }
-            self.panelContainer?.layoutSubtreeIfNeeded()
-            let measured = self.measurePanelHeight(hosting: hosting)
+            guard self.panel.isVisible,
+                let container = self.panelContainer,
+                let hosting = self.hostingController
+            else { return }
+            let measured = self.measurePanelHeight(container: container, hosting: hosting)
             guard abs(measured - self.lastContentHeight) > 0.5 else { return }
             self.lastContentHeight = measured
             let targetSize = NSSize(width: Self.panelWidth, height: measured)
@@ -276,8 +284,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             container.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
 
-        container.layoutSubtreeIfNeeded()
-        let initialHeight = measurePanelHeight(hosting: hosting)
+        let initialHeight = measurePanelHeight(container: container, hosting: hosting)
         lastContentHeight = initialHeight
         let size = NSSize(width: Self.panelWidth, height: initialHeight)
         let menuHeight = NSStatusBar.system.thickness
