@@ -599,14 +599,14 @@ enum AppleSmartBatteryParser {
             healthPercent = nil
         }
 
-        let rawCurrentCapacityMAh =
-            (signedInt64(props["AppleRawCurrentCapacity"])
+        let rawCurrentCap: Int64? =
+            signedInt64(props["AppleRawCurrentCapacity"])
             ?? signedInt64(batteryData?["AppleRawCurrentCapacity"])
-            ?? signedInt64(batteryData?["RemainingCapacity"]))
-            .flatMap { $0 > 0 ? Int($0) : nil }
+            ?? signedInt64(batteryData?["RemainingCapacity"])
+        let rawCurrentCapacityMAh = rawCurrentCap.flatMap { $0 > 0 ? Int($0) : nil }
         let nominalMaxCapacityMAh = nominalMax.flatMap { $0 > 0 ? Int($0) : nil }
-        let validVoltageMV = (voltageMV ?? signedInt64(props["AppleRawBatteryVoltage"]))
-            .flatMap { $0 > 0 ? Int($0) : nil }
+        let resolvedVoltageMV: Int64? = voltageMV ?? signedInt64(props["AppleRawBatteryVoltage"])
+        let validVoltageMV = resolvedVoltageMV.flatMap { $0 > 0 ? Int($0) : nil }
 
         return BatteryTelemetry(
             levelPercent: levelPercent,

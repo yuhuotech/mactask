@@ -47,6 +47,12 @@ struct Dashboard: View {
             : []
         let accent = Theme.metricAccent(.cpu, scheme: scheme)
 
+        let base = mainContent(snapshot: snapshot, rows: rows, accent: accent)
+        let observed = attachLifecycleObservers(to: base)
+        return attachModals(to: observed)
+    }
+
+    private func mainContent(snapshot: Snapshot, rows: [ProcessRow], accent: Color) -> some View {
         HStack(spacing: 0) {
             sidebar(snapshot: snapshot)
                 .frame(width: 194)
@@ -69,118 +75,139 @@ struct Dashboard: View {
             Button("收起详情") { clearCurrentSelection() }
                 .keyboardShortcut(.escape, modifiers: []).opacity(0).accessibilityHidden(true)
         }
-        .onAppear {
-            monitor.openMainWindow = { openWindow(id: "main") }
-            ensureNetworkMonitor()
-            syncSectionWorkers()
-            refreshInspector()
-        }
-        .onDisappear {
-            networkMonitor?.stop()
-            storage.cancelScan()
-            storageCleaner.cancel()
-            memoryReclaimer.cancel()
-            monitor.setMemoryReclaimActive(false)
-        }
-        .onChange(of: monitor.section) { _, next in
-            if next != .storage { selectedStorageEntry = nil }
-            if next != .network { selectedNetworkPID = nil }
-            syncSectionWorkers()
-            refreshInspector()
-        }
-        .onChange(of: monitor.mainVisible) { _, _ in
-            syncSectionWorkers()
-        }
-        .onChange(of: monitor.selection) { _, _ in
-            refreshInspector()
-        }
-        .onChange(of: selectedNetworkPID) { _, _ in
-            refreshInspector()
-        }
-        .onChange(of: selectedStorageEntry) { _, _ in
-            refreshInspector()
-        }
-        .onChange(of: storage.mode) { _, _ in
-            selectedStorageEntry = nil
-        }
-        .onChange(of: storage.breadcrumbs) { _, _ in
-            selectedStorageEntry = nil
-        }
-        .onChange(of: monitor.mainSnapshot.timestamp) { _, _ in
-            if monitor.section.supportsProcessSelection && monitor.selection != nil {
-                refreshInspector()
-            } else if monitor.section == .network && selectedNetworkPID != nil {
+    }
+
+    private func attachLifecycleObservers<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                monitor.openMainWindow = { openWindow(id: "main") }
+                ensureNetworkMonitor()
+                syncSectionWorkers()
                 refreshInspector()
             }
-        }
-        .sheet(item: $watchdogEditor) { context in
-            WatchdogRuleEditorSheet(
-                initialRule: context.rule,
-                isEditing: context.isEditing,
-                runningProcesses: monitor.mainSnapshot.rows,
-                onSave: { saved in
-                    watchdog.addOrUpdateRule(saved)
-                    watchdogEditor = nil
-                    monitor.notice =
-                        context.isEditing ? "已更新守护规则「\(saved.name)」" : "已添加守护规则「\(saved.name)」"
-                },
-                onCancel: {
-                    watchdogEditor = nil
+            .onDisappear {
+                networkMonitor?.stop()
+                storage.cancelScan()
+                storageCleaner.cancel()
+                memoryReclaimer.cancel()
+                monitor.setMemoryReclaimActive(false)
+            }
+            .onChange(of: monitor.section) { _, next in
+                if next != .storage { selectedStorageEntry = nil }
+                if next != .network { selectedNetworkPID = nil }
+                syncSectionWorkers()
+                refreshInspector()
+            }
+            .onChange(of: monitor.mainVisible) { _, _ in
+                syncSectionWorkers()
+            }
+            .onChange(of: monitor.selection) { _, _ in
+                refreshInspector()
+            }
+            .onChange(of: selectedNetworkPID) { _, _ in
+                refreshInspector()
+            }
+            .onChange(of: selectedStorageEntry) { _, _ in
+                refreshInspector()
+            }
+            .onChange(of: storage.mode) { _, _ in
+                selectedStorageEntry = nil
+            }
+            .onChange(of: storage.breadcrumbs) { _, _ in
+                selectedStorageEntry = nil
+            }
+            .onChange(of: monitor.mainSnapshot.timestamp) { _, _ in
+                if monitor.section.supportsProcessSelection && monitor.selection != nil {
+                    refreshInspector()
+                } else if monitor.section == .network && selectedNetworkPID != nil {
+                    refreshInspector()
                 }
-            )
-        }
-        .alert(
-            "删除「\(pendingStorageDelete?.name ?? "")」？",
-            isPresented: Binding(
-                get: { pendingStorageDelete != nil },
-                set: { if !$0 { pendingStorageDelete = nil } }
-            ),
-            presenting: pendingStorageDelete
-        ) { target in
-            let isInTrash =
-                target.path.map {
-                    StorageDeleteGuard.normalize($0)
-                        .hasPrefix(StorageDeleteGuard.normalize(NSHomeDirectory()) + "/.Trash/")
-                } == true
-            if !isInTrash {
-                Button("移入废纸篓（可恢复）") {
-                    pendingStorageDelete = nil
-                    deleteStorageEntry(target, mode: .moveToTrash)
-                }
             }
-            Button(isInTrash ? "立即彻底删除" : "直接彻底删除（立即释放）", role: .destructive) {
+    }
+
+    private func attachModals<Content: View>(to content: Content) -> some View {
+        let storageAlertPresented = Binding(
+            get: { pendingStorageDelete != nil },
+            set: { if !$0 { pendingStorageDelete = nil } }
+        )
+        let terminationAlertPresented = Binding(
+            get: { pendingProcessTermination != nil },
+            set: { if !$0 { pendingProcessTermination = nil } }
+        )
+        return
+            content
+            .sheet(item: $watchdogEditor) { context in
+                WatchdogRuleEditorSheet(
+                    initialRule: context.rule,
+                    isEditing: context.isEditing,
+                    runningProcesses: monitor.mainSnapshot.rows,
+                    onSave: { saved in
+                        watchdog.addOrUpdateRule(saved)
+                        watchdogEditor = nil
+                        monitor.notice =
+                            context.isEditing ? "已更新守护规则「\(saved.name)」" : "已添加守护规则「\(saved.name)」"
+                    },
+                    onCancel: {
+                        watchdogEditor = nil
+                    }
+                )
+            }
+            .alert(
+                "删除「\(pendingStorageDelete?.name ?? "")」？",
+                isPresented: storageAlertPresented,
+                presenting: pendingStorageDelete
+            ) { target in
+                storageDeleteAlertButtons(for: target)
+            } message: { target in
+                Text(
+                    "\(target.size.storageSize) · \(target.path.map { StorageScanEngine.shortDisplayPath($0) } ?? target.subtitle)\n可选择「移入废纸篓」保留撤销余地，或「直接彻底删除」立即释放磁盘空间。"
+                )
+            }
+            .alert(
+                "结束进程「\(pendingProcessTermination?.name ?? "")」？",
+                isPresented: terminationAlertPresented,
+                presenting: pendingProcessTermination
+            ) { target in
+                processTerminationAlertButtons(for: target)
+            } message: { target in
+                Text("PID \(target.pid) · 「正常退出」会请求进程安全保存后退出；若进程无响应，可选择「强制结束」（未保存数据可能丢失）。")
+            }
+    }
+
+    @ViewBuilder
+    private func storageDeleteAlertButtons(for target: StorageEntry) -> some View {
+        let isInTrash =
+            target.path.map {
+                StorageDeleteGuard.normalize($0)
+                    .hasPrefix(StorageDeleteGuard.normalize(NSHomeDirectory()) + "/.Trash/")
+            } == true
+        if !isInTrash {
+            Button("移入废纸篓（可恢复）") {
                 pendingStorageDelete = nil
-                deleteStorageEntry(target, mode: .deletePermanently)
+                deleteStorageEntry(target, mode: .moveToTrash)
             }
-            Button("取消", role: .cancel) {
-                pendingStorageDelete = nil
-            }
-        } message: { target in
-            Text(
-                "\(target.size.storageSize) · \(target.path.map { StorageScanEngine.shortDisplayPath($0) } ?? target.subtitle)\n可选择「移入废纸篓」保留撤销余地，或「直接彻底删除」立即释放磁盘空间。"
-            )
         }
-        .alert(
-            "结束进程「\(pendingProcessTermination?.name ?? "")」？",
-            isPresented: Binding(
-                get: { pendingProcessTermination != nil },
-                set: { if !$0 { pendingProcessTermination = nil } }
-            ),
-            presenting: pendingProcessTermination
-        ) { target in
-            Button("正常退出") {
-                pendingProcessTermination = nil
-                terminateProcess(target, mode: .graceful)
-            }
-            Button("强制结束", role: .destructive) {
-                pendingProcessTermination = nil
-                terminateProcess(target, mode: .force)
-            }
-            Button("取消", role: .cancel) {
-                pendingProcessTermination = nil
-            }
-        } message: { target in
-            Text("PID \(target.pid) · 「正常退出」会请求进程安全保存后退出；若进程无响应，可选择「强制结束」（未保存数据可能丢失）。")
+        Button(isInTrash ? "立即彻底删除" : "直接彻底删除（立即释放）", role: .destructive) {
+            pendingStorageDelete = nil
+            deleteStorageEntry(target, mode: .deletePermanently)
+        }
+        Button("取消", role: .cancel) {
+            pendingStorageDelete = nil
+        }
+    }
+
+    @ViewBuilder
+    private func processTerminationAlertButtons(for target: ProcessTerminationTarget) -> some View {
+        Button("正常退出") {
+            pendingProcessTermination = nil
+            terminateProcess(target, mode: .graceful)
+        }
+        Button("强制结束", role: .destructive) {
+            pendingProcessTermination = nil
+            terminateProcess(target, mode: .force)
+        }
+        Button("取消", role: .cancel) {
+            pendingProcessTermination = nil
         }
     }
 
