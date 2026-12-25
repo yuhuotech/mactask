@@ -424,6 +424,10 @@ struct Dashboard: View {
                                 MetricPillBadge(text: reading.thermalState.label, accent: .orange)
                             }
                         }
+                        if let cycleSummary = snapshot.energyCycleSummary {
+                            MetricPillBadge(text: "本轮 · \(cycleSummary.compactBadge)", accent: gradient.start)
+                                .help(cycleSummary.columnTooltip)
+                        }
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text(reading?.systemPowerWatts.map(EnergyFormat.systemWatts) ?? "—")
@@ -800,7 +804,8 @@ struct Dashboard: View {
             let energyRows = snapshot.filteredEnergy(query: monitor.query, order: monitor.energyOrder)
             EnergyTable(
                 monitor: monitor, rows: energyRows, selection: monitor.selection,
-                reveal: monitor.reveal, order: monitor.energyOrder, actions: processRowActions
+                reveal: monitor.reveal, order: monitor.energyOrder,
+                cycleSummary: snapshot.energyCycleSummary, actions: processRowActions
             )
             .overlay {
                 if let message = snapshot.processError {
@@ -1321,6 +1326,9 @@ struct Dashboard: View {
                 query: monitor.query, order: monitor.energyOrder
             ).count
             let windowText = EnergyFormat.windowDuration(snapshot.energyWindowSeconds)
+            if let cycleDesc = snapshot.energyCycleSummary?.footerDescription {
+                return "\(energyCount) 个进程 · \(cycleDesc) · 1h（\(windowText)）· 不含屏幕与受限进程"
+            }
             return "\(energyCount) 个进程 · 1h能耗（\(windowText)）· 不含屏幕与受限系统进程"
         case .storage:
             if storage.mode == .cleanup {

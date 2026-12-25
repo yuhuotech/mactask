@@ -170,6 +170,9 @@ struct ProcessDetailDrawer: View {
                     if let cpuTime = detail.cpuTimeSeconds {
                         metaItem(label: "累计 CPU", value: InspectorFormat.duration(cpuTime))
                     }
+                    if let cycle = processRow?.energyCycleJoules {
+                        metaItem(label: "本轮能耗", value: EnergyFormat.wattHours(fromJoules: cycle))
+                    }
                     if let h1 = processRow?.energy1hJoules {
                         metaItem(label: "1h能耗", value: EnergyFormat.wattHours(fromJoules: h1))
                     }

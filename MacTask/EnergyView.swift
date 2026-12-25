@@ -146,6 +146,7 @@ struct EnergyTable: NSViewRepresentable {
     let selection: ProcessID?
     let reveal: ProcessID?
     let order: EnergyOrder
+    var cycleSummary: EnergyCycleSummary? = nil
     var actions: ProcessRowActions? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(monitor: monitor, actions: actions) }
@@ -171,29 +172,37 @@ struct EnergyTable: NSViewRepresentable {
             column.title = key.rawValue
             switch key {
             case .name:
-                column.minWidth = 150
-                column.width = 230
+                column.minWidth = 136
+                column.width = 206
+            case .cycle:
+                column.minWidth = 84
+                column.width = 94
             case .energy1h:
-                column.minWidth = 86
-                column.width = 96
-            case .energy:
-                column.minWidth = 80
-                column.width = 88
-            case .wakeups:
-                column.minWidth = 74
+                column.minWidth = 76
                 column.width = 84
+            case .energy:
+                column.minWidth = 72
+                column.width = 80
+            case .wakeups:
+                column.minWidth = 68
+                column.width = 78
             case .cpu:
-                column.minWidth = 66
-                column.width = 76
+                column.minWidth = 60
+                column.width = 70
             case .pid:
-                column.minWidth = 56
-                column.width = 64
+                column.minWidth = 52
+                column.width = 60
             }
             column.headerCell.alignment = key == .name ? .left : .right
             column.sortDescriptorPrototype = NSSortDescriptor(
                 key: key.rawValue, ascending: key == .name || key == .pid)
+            if key == .cycle {
+                column.headerToolTip =
+                    cycleSummary?.columnTooltip
+                    ?? "本轮动态能耗：电池模式统计拔电以来，插电模式按等效满电消耗动态自适应（2h~10h），默认按此排序"
+            }
             if key == .energy1h {
-                column.headerToolTip = "过去 1 小时滑动窗口内内核 PMU 累计计算能耗（mWh / Wh），默认按此排序"
+                column.headerToolTip = "过去 1 小时滑动窗口内内核 PMU 累计计算能耗（mWh / Wh）"
             }
             if key == .energy {
                 column.headerToolTip = "当前采样周期内内核 PMU 记账的进程瞬时计算功耗（mW / W）"
@@ -216,8 +225,19 @@ struct EnergyTable: NSViewRepresentable {
         guard let table = scroll.documentView as? NSTableView else { return }
         let coordinator = context.coordinator
         coordinator.actions = actions
+        coordinator.cycleActiveSeconds = cycleSummary?.activeSeconds ?? 0
         coordinator.updating = true
         defer { coordinator.updating = false }
+        if let cycleColumn = table.tableColumn(
+            withIdentifier: NSUserInterfaceItemIdentifier(EnergyColumn.cycle.rawValue))
+        {
+            let nextTooltip =
+                cycleSummary?.columnTooltip
+                ?? "本轮动态能耗：电池模式统计拔电以来，插电模式按等效满电消耗动态自适应（2h~10h），默认按此排序"
+            if cycleColumn.headerToolTip != nextTooltip {
+                cycleColumn.headerToolTip = nextTooltip
+            }
+        }
         if table.sortDescriptors.first?.key != order.column.rawValue
             || table.sortDescriptors.first?.ascending != order.ascending
         {
@@ -257,6 +277,7 @@ struct EnergyTable: NSViewRepresentable {
             didSet { menuDelegate.actions = actions }
         }
         var rows: [ProcessRow] = []
+        var cycleActiveSeconds: TimeInterval = 0
         var updating = false
         private let menuDelegate = ProcessTableMenuDelegate()
 
@@ -311,12 +332,21 @@ struct EnergyTable: NSViewRepresentable {
                 if cell.textField?.stringValue != entry.name { cell.textField?.stringValue = entry.name }
                 let icon = appIcon(entry.id)
                 if cell.imageView?.image !== icon { cell.imageView?.image = icon }
+            case .cycle:
+                let text = entry.energyCycleJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
+                if cell.textField?.stringValue != text { cell.textField?.stringValue = text }
+                if let badge = cell as? EnergyBadgeCellView {
+                    badge.applyHeat(
+                        color: Theme.processEnergyCycleNSColor(
+                            for: entry.energyCycleJoules, activeSeconds: cycleActiveSeconds))
+                }
             case .energy1h:
                 let text = entry.energy1hJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
                 if cell.textField?.stringValue != text { cell.textField?.stringValue = text }
-                if let badge = cell as? EnergyBadgeCellView {
-                    badge.applyHeat(color: Theme.processEnergy1hNSColor(for: entry.energy1hJoules))
-                }
+                let color = Theme.processEnergy1hNSColor(for: entry.energy1hJoules)
+                cell.textField?.textColor = color ?? .secondaryLabelColor
+                cell.textField?.font = .monospacedDigitSystemFont(
+                    ofSize: 12, weight: color != nil ? .medium : .regular)
             case .energy:
                 let text = entry.energyWatts.map(EnergyFormat.processWatts) ?? "—"
                 if cell.textField?.stringValue != text { cell.textField?.stringValue = text }
@@ -340,7 +370,7 @@ struct EnergyTable: NSViewRepresentable {
         }
 
         private func makeCell(_ column: EnergyColumn) -> NSTableCellView {
-            if column == .energy1h {
+            if column == .cycle {
                 return EnergyBadgeCellView(identifier: NSUserInterfaceItemIdentifier(column.rawValue))
             }
             let cell = NSTableCellView()
@@ -367,7 +397,7 @@ struct EnergyTable: NSViewRepresentable {
                     icon.heightAnchor.constraint(equalToConstant: 20),
                     label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
                 ])
-            case .energy, .wakeups, .cpu:
+            case .energy1h, .energy, .wakeups, .cpu:
                 label.alignment = .right
                 label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
                 label.textColor = .secondaryLabelColor
@@ -377,7 +407,7 @@ struct EnergyTable: NSViewRepresentable {
                 label.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
                 label.textColor = .tertiaryLabelColor
                 label.leadingAnchor.constraint(equalTo: cell.leadingAnchor).isActive = true
-            case .energy1h:
+            case .cycle:
                 break
             }
             NSLayoutConstraint.activate([

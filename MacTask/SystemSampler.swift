@@ -114,6 +114,7 @@ actor SystemSampler {
     private var previousUsage: [ProcessID: ProcessUsageSample] = [:]
     private var processMeta: [ProcessID: ProcessMetaCache] = [:]
     private var energyWindow = EnergyWindowTracker()
+    private var energyCycle = EnergyCycleTracker()
     private var lastBackgroundEnergyTick: Date?
     private var runtimeEstimator = BatteryRuntimeEstimator()
     private var lastBatteryPoll: Date?
@@ -136,6 +137,7 @@ actor SystemSampler {
         traffic = nil
         processMeta.removeAll(keepingCapacity: false)
         energyWindow.reset()
+        energyCycle.handleSleepInterruption()
         lastBackgroundEnergyTick = nil
         lastBatteryPoll = nil
         runtimeEstimator.handleSleepInterruption()
@@ -156,18 +158,32 @@ actor SystemSampler {
             traffic = nil
             result.networkError = error.localizedDescription
         }
-        // 菜单栏常驻期间按 60s（低电量模式 120s）低频打点 1h 累计能耗，显著降低后台进程遍历开销。
+        // 零新增定时器：按续航估算器自适应间隔（15s→30s→60s）搭车读取单节点电池遥测；
+        // 当 60s（低电量 120s）能耗检查点到期时复用同一次单节点电池读数，不额外访问 SMC 驱动。
         let checkpointInterval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 120 : 60
-        if lastBackgroundEnergyTick.map({ now.timeIntervalSince($0) >= checkpointInterval }) ?? true {
-            recordLightweightEnergyCheckpoint(now: now)
-            lastBackgroundEnergyTick = now
-        }
-        // 零新增定时器：按续航估算器自适应间隔（15s→30s→60s）搭车读取单节点电池遥测，后台预热渐进模型。
+        let shouldRecordEnergy =
+            lastBackgroundEnergyTick.map({ now.timeIntervalSince($0) >= checkpointInterval }) ?? true
         let batteryInterval = runtimeEstimator.recommendedSamplingInterval
-        if lastBatteryPoll.map({ now.timeIntervalSince($0) >= batteryInterval }) ?? true {
+        let shouldPollBattery =
+            shouldRecordEnergy || (lastBatteryPoll.map({ now.timeIntervalSince($0) >= batteryInterval }) ?? true)
+        var polledBattery: BatteryTelemetry?
+        if shouldPollBattery {
             let battery = energyReader.readBatteryOnly()
             _ = runtimeEstimator.update(battery: battery, now: now)
             lastBatteryPoll = now
+            polledBattery = battery
+        }
+        if shouldRecordEnergy {
+            let info = ProcessInfo.processInfo
+            let lightweightEnergy = SystemEnergyReading.compose(
+                smcSystemWatts: nil,
+                smcAdapterWatts: nil,
+                battery: polledBattery,
+                thermalState: EnergyThermalState(info.thermalState),
+                isLowPowerModeEnabled: info.isLowPowerModeEnabled
+            )
+            recordLightweightEnergyCheckpoint(now: now, energy: lightweightEnergy)
+            lastBackgroundEnergyTick = now
         }
         return result
     }
@@ -179,7 +195,7 @@ actor SystemSampler {
             || entry.kp_eproc.e_pcred.p_svuid == effectiveUID
     }
 
-    private func recordLightweightEnergyCheckpoint(now: Date) {
+    private func recordLightweightEnergyCheckpoint(now: Date, energy: SystemEnergyReading?) {
         guard let list = try? DarwinSysctl.readProcessList() else { return }
         let euid = geteuid()
         var samples: [(id: ProcessID, totalEnergyNJ: UInt64)] = []
@@ -200,6 +216,7 @@ actor SystemSampler {
             samples.append((id: id, totalEnergyNJ: info.ri_energy_nj &+ info.ri_billed_energy))
         }
         _ = energyWindow.record(samples: samples, now: now)
+        _ = energyCycle.record(samples: samples, energy: energy, now: now)
     }
 
     func sample(reset: Bool, now: Date = Date()) -> Snapshot {
@@ -252,7 +269,7 @@ actor SystemSampler {
         if disk == nil && lastDiskRead != nil { result.warnings.append("存储容量不可用") }
 
         do {
-            try readProcesses(into: &result, now: now)
+            try readProcesses(into: &result, energy: result.energy, now: now)
         } catch {
             previousTime = nil
             previousUsage.removeAll()
@@ -289,7 +306,7 @@ actor SystemSampler {
         return Capacity(used: used, total: total)
     }
 
-    private func readProcesses(into result: inout Snapshot, now: Date) throws {
+    private func readProcesses(into result: inout Snapshot, energy: SystemEnergyReading?, now: Date) throws {
         let list = try DarwinSysctl.readProcessList()
         // ri_user_time、ri_system_time 和 mach_absolute_time 使用相同的时基。
         let time = mach_absolute_time()
@@ -380,8 +397,10 @@ actor SystemSampler {
             )
         }
         let windowJoules = energyWindow.record(samples: energySamples, now: now)
+        let cycleResult = energyCycle.record(samples: energySamples, energy: energy, now: now)
         lastBackgroundEnergyTick = now
         result.energyWindowSeconds = energyWindow.observedWindowSeconds(at: now)
+        result.energyCycleSummary = cycleResult.summary
         result.rows.reserveCapacity(pendingRows.count)
         for item in pendingRows {
             result.rows.append(
@@ -392,6 +411,7 @@ actor SystemSampler {
                     memory: item.memory,
                     energyWatts: item.energyWatts,
                     energy1hJoules: windowJoules[item.id],
+                    energyCycleJoules: cycleResult.joules[item.id],
                     idleWakeupsPerSecond: item.idleWakeupsPerSecond,
                     executablePath: item.executablePath
                 )

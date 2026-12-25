@@ -98,6 +98,7 @@ struct BatteryTelemetry: Equatable, Sendable {
     let cycleCount: Int?
     let healthPercent: Int?
     let rawCurrentCapacityMAh: Int?
+    let nominalMaxCapacityMAh: Int?
     let voltageMV: Int?
     let estimatedRuntime: BatteryRuntimeEstimate?
 
@@ -114,6 +115,7 @@ struct BatteryTelemetry: Equatable, Sendable {
         cycleCount: Int?,
         healthPercent: Int?,
         rawCurrentCapacityMAh: Int? = nil,
+        nominalMaxCapacityMAh: Int? = nil,
         voltageMV: Int? = nil,
         estimatedRuntime: BatteryRuntimeEstimate? = nil
     ) {
@@ -129,6 +131,7 @@ struct BatteryTelemetry: Equatable, Sendable {
         self.cycleCount = cycleCount
         self.healthPercent = healthPercent
         self.rawCurrentCapacityMAh = rawCurrentCapacityMAh
+        self.nominalMaxCapacityMAh = nominalMaxCapacityMAh
         self.voltageMV = voltageMV
         self.estimatedRuntime = estimatedRuntime
     }
@@ -136,6 +139,12 @@ struct BatteryTelemetry: Equatable, Sendable {
     var remainingWattHours: Double? {
         guard let mah = rawCurrentCapacityMAh, let mv = voltageMV, mah > 0, mv > 0 else { return nil }
         return Double(mah) * Double(mv) / 1_000_000.0
+    }
+
+    var fullChargeWattHours: Double? {
+        guard let maxMAh = nominalMaxCapacityMAh, let mv = voltageMV, maxMAh > 0, mv > 0 else { return nil }
+        let wh = Double(maxMAh) * Double(mv) / 1_000_000.0
+        return (15.0...250.0).contains(wh) ? wh : nil
     }
 
     var displayRemainingMinutes: Int? {
@@ -159,6 +168,7 @@ struct BatteryTelemetry: Equatable, Sendable {
             cycleCount: cycleCount,
             healthPercent: healthPercent,
             rawCurrentCapacityMAh: rawCurrentCapacityMAh,
+            nominalMaxCapacityMAh: nominalMaxCapacityMAh,
             voltageMV: voltageMV,
             estimatedRuntime: estimate
         )
@@ -352,6 +362,18 @@ enum EnergyFormat {
         if total < 60 { return "已采集 \(total) 秒" }
         let mins = total / 60
         return "已采集 \(mins) 分钟"
+    }
+
+    static func shortDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 { return "<1m" }
+        let totalMinutes = total / 60
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        if hours > 0 {
+            return mins > 0 ? "\(hours)h \(mins)m" : "\(hours)h"
+        }
+        return "\(mins)m"
     }
 
     static func wakeupsPerSecond(_ rate: Double) -> String {
@@ -582,6 +604,7 @@ enum AppleSmartBatteryParser {
             ?? signedInt64(batteryData?["AppleRawCurrentCapacity"])
             ?? signedInt64(batteryData?["RemainingCapacity"]))
             .flatMap { $0 > 0 ? Int($0) : nil }
+        let nominalMaxCapacityMAh = nominalMax.flatMap { $0 > 0 ? Int($0) : nil }
         let validVoltageMV = (voltageMV ?? signedInt64(props["AppleRawBatteryVoltage"]))
             .flatMap { $0 > 0 ? Int($0) : nil }
 
@@ -598,6 +621,7 @@ enum AppleSmartBatteryParser {
             cycleCount: cycleCount,
             healthPercent: healthPercent,
             rawCurrentCapacityMAh: rawCurrentCapacityMAh,
+            nominalMaxCapacityMAh: nominalMaxCapacityMAh,
             voltageMV: validVoltageMV
         )
     }
@@ -737,6 +761,614 @@ struct EnergyWindowTracker: Sendable {
     }
 
     private func interpolate(from a: Checkpoint, to b: Checkpoint, at target: Date) -> Double {
+        let span = b.time.timeIntervalSince(a.time)
+        guard span > 0, b.energyNJ >= a.energyNJ else { return Double(a.energyNJ) }
+        let ratio = min(1, max(0, target.timeIntervalSince(a.time) / span))
+        return Double(a.energyNJ) + Double(b.energyNJ - a.energyNJ) * ratio
+    }
+}
+
+struct EnergyCycleSummary: Equatable, Sendable {
+    enum Mode: Equatable, Sendable {
+        case onBattery
+        case recentBatteryCarryover
+        case pluggedAdaptive
+        case pluggedActiveFallback
+    }
+
+    let mode: Mode
+    let elapsedSeconds: TimeInterval
+    let activeSeconds: TimeInterval
+    let batteryDropPercent: Int?
+    let targetBudgetWh: Double?
+    let accumulatedWh: Double?
+    let isWarmingUp: Bool
+
+    var compactBadge: String {
+        let dur = EnergyFormat.shortDuration(
+            mode == .pluggedAdaptive || mode == .pluggedActiveFallback
+                ? activeSeconds : elapsedSeconds)
+        switch mode {
+        case .onBattery:
+            return "拔电 \(dur)"
+        case .recentBatteryCarryover:
+            return "上轮拔电 \(dur)"
+        case .pluggedAdaptive, .pluggedActiveFallback:
+            return isWarmingUp ? "已采 \(dur)" : "近 \(dur)"
+        }
+    }
+
+    var footerDescription: String {
+        let dur = EnergyFormat.shortDuration(
+            mode == .pluggedAdaptive || mode == .pluggedActiveFallback
+                ? activeSeconds : elapsedSeconds)
+        switch mode {
+        case .onBattery:
+            if let drop = batteryDropPercent, drop >= 1 {
+                return "本轮（拔电 \(dur) · 掉电 \(drop)%）"
+            }
+            return "本轮（拔电以来 \(dur)）"
+        case .recentBatteryCarryover:
+            if let drop = batteryDropPercent, drop >= 1 {
+                return "本轮（上轮拔电以来 \(dur) · 曾掉电 \(drop)%）"
+            }
+            return "本轮（上轮拔电以来 \(dur)）"
+        case .pluggedAdaptive:
+            if isWarmingUp {
+                return "本轮（已采 \(dur) · 等效满电动态窗）"
+            }
+            return "本轮（近 \(dur) · 等效满电动态窗）"
+        case .pluggedActiveFallback:
+            if isWarmingUp {
+                return "本轮（已采 \(dur)）"
+            }
+            return "本轮（近 \(dur) 活跃使用）"
+        }
+    }
+
+    var columnTooltip: String {
+        switch mode {
+        case .onBattery:
+            let dur = EnergyFormat.shortDuration(elapsedSeconds)
+            let dropText = (batteryDropPercent ?? 0) >= 1 ? "，累计掉电 \(batteryDropPercent!)%" : ""
+            return "本轮动态能耗：当前处于电池供电，统计自上次断开电源以来（\(dur)\(dropText)）各进程累计能耗；合盖休眠不断档"
+        case .recentBatteryCarryover:
+            let dur = EnergyFormat.shortDuration(elapsedSeconds)
+            let dropText = (batteryDropPercent ?? 0) >= 1 ? "（曾掉电 \(batteryDropPercent!)%）" : ""
+            return "本轮动态能耗：刚从电池切换至插电，继续锁定上轮拔电起点（已涵盖 \(dur)\(dropText)），便于排查刚才的耗电元凶"
+        case .pluggedAdaptive:
+            let dur = EnergyFormat.shortDuration(activeSeconds)
+            let budgetText: String
+            if let target = targetBudgetWh {
+                budgetText = String(format: "（按 %.0f Wh 等效满电预算自适应，夹紧 2h~10h）", target)
+            } else {
+                budgetText = "（按等效满电预算自适应，夹紧 2h~10h）"
+            }
+            if isWarmingUp {
+                return "本轮动态能耗：当前插电稳态，已采集 \(dur)\(budgetText)；高负载自动收紧窗口，轻负载自动拉长"
+            }
+            return "本轮动态能耗：当前插电稳态，动态回溯近 \(dur) 活跃使用\(budgetText)；高负载自动收紧窗口，轻负载自动拉长"
+        case .pluggedActiveFallback:
+            let dur = EnergyFormat.shortDuration(activeSeconds)
+            if isWarmingUp {
+                return "本轮动态能耗：已采集 \(dur) 活跃使用（满载后自动追踪近 6h 活跃使用，自动剔除休眠空洞）"
+            }
+            return "本轮动态能耗：动态追踪近 \(dur) 活跃使用（自动剔除休眠空洞）"
+        }
+    }
+}
+
+// 三工况自适应本轮能耗追踪器：
+// 1. 电池模式：锁定本次拔电时刻（拔电快照支持最长 24h，合盖休眠不清空）；
+// 2. 刚从有效电池消耗切至插电：在回溯保护期内锁定上轮拔电起点，不稀释刚才的掉电真凶；
+// 3. 长期插电 / 台式 Mac：按电池满电容量等效消耗动态回溯（夹紧 2h~10h 活跃时长），无传感回退至 6h 活跃窗。
+struct EnergyCycleTracker: Sendable {
+    struct Configuration: Equatable, Sendable {
+        var maxRetentionSeconds: TimeInterval = 12 * 3_600
+        var maxBatterySessionSeconds: TimeInterval = 24 * 3_600
+        var checkpointInterval: TimeInterval = 120
+        var sleepGapThreshold: TimeInterval = 300
+        var briefPlugGlitchSeconds: TimeInterval = 60
+        var minCarryoverDropPercent: Int = 15
+        var minCarryoverDischargeSeconds: TimeInterval = 30 * 60
+        var carryoverBaseDuration: TimeInterval = 2 * 3_600
+        var carryoverChargingMaxDuration: TimeInterval = 3 * 3_600
+        var carryoverChargedLevel: Int = 90
+        var budgetFraction: Double = 0.85
+        var minAdaptiveActiveSeconds: TimeInterval = 2 * 3_600
+        var maxAdaptiveActiveSeconds: TimeInterval = 10 * 3_600
+        var fallbackActiveSeconds: TimeInterval = 6 * 3_600
+    }
+
+    private struct BatterySession: Sendable {
+        let startTime: Date
+        let startLevelPercent: Int
+        var lowestLevelPercent: Int
+        var activeDischargeSeconds: TimeInterval
+        var baselineByProcess: [ProcessID: UInt64]
+    }
+
+    private struct CompletedBatteryCarryover: Sendable {
+        let unplugTime: Date
+        let pluggedInAt: Date
+        let dropPercent: Int
+        let activeDischargeSeconds: TimeInterval
+        var baselineByProcess: [ProcessID: UInt64]
+        let startLevelPercent: Int
+        let lowestLevelPercent: Int
+    }
+
+    private struct PowerSegment: Sendable {
+        let start: Date
+        var end: Date
+        var activeSeconds: TimeInterval
+        var systemWh: Double?
+    }
+
+    let config: Configuration
+    private(set) var startedAt: Date?
+    private var lastSampleTime: Date?
+    private var lastKnownBatteryFullWh: Double?
+    private var currentBatterySession: BatterySession?
+    private var recentCarryover: CompletedBatteryCarryover?
+    private var lastBriefPlug: (pluggedAt: Date, session: BatterySession)?
+    private var processHistory: [ProcessID: [EnergyWindowTracker.Checkpoint]] = [:]
+    private var powerSegments: [PowerSegment] = []
+
+    init(config: Configuration = Configuration()) {
+        self.config = config
+    }
+
+    mutating func handleSleepInterruption() {
+        // 仅断开相邻样本的连续性，绝不清空拔电快照与历史检查点，保证合盖休眠后本轮能耗无缝延续。
+        lastSampleTime = nil
+    }
+
+    mutating func reset() {
+        startedAt = nil
+        lastSampleTime = nil
+        lastKnownBatteryFullWh = nil
+        currentBatterySession = nil
+        recentCarryover = nil
+        lastBriefPlug = nil
+        processHistory.removeAll(keepingCapacity: true)
+        powerSegments.removeAll(keepingCapacity: true)
+    }
+
+    mutating func record(
+        samples: [(id: ProcessID, totalEnergyNJ: UInt64)],
+        energy: SystemEnergyReading?,
+        now: Date
+    ) -> (joules: [ProcessID: Double], summary: EnergyCycleSummary) {
+        if startedAt == nil {
+            startedAt = now
+        }
+        let dt = advanceTimeline(energy: energy, now: now)
+        updatePowerState(samples: samples, battery: energy?.battery, dt: dt, now: now)
+        updateProcessHistory(samples: samples, now: now)
+
+        let activeSnapshot = Set(samples.map(\.id))
+        if var session = currentBatterySession {
+            session.baselineByProcess = session.baselineByProcess.filter {
+                activeSnapshot.contains($0.key)
+            }
+            currentBatterySession = session
+        }
+        if var carryover = recentCarryover {
+            carryover.baselineByProcess = carryover.baselineByProcess.filter {
+                activeSnapshot.contains($0.key)
+            }
+            recentCarryover = carryover
+        }
+
+        // 1. 工况一：电池供电中
+        if let session = currentBatterySession {
+            let clampedAnchor = max(session.startTime, now.addingTimeInterval(-config.maxBatterySessionSeconds))
+            let useSessionBaseline = now.timeIntervalSince(session.startTime) <= config.maxBatterySessionSeconds
+            let joules = computeProcessJoules(
+                samples: samples,
+                anchor: clampedAnchor,
+                now: now,
+                baselineSnapshot: useSessionBaseline ? session.baselineByProcess : nil
+            )
+            let drop = max(0, session.startLevelPercent - session.lowestLevelPercent)
+            let summary = EnergyCycleSummary(
+                mode: .onBattery,
+                elapsedSeconds: max(0, now.timeIntervalSince(clampedAnchor)),
+                activeSeconds: session.activeDischargeSeconds,
+                batteryDropPercent: drop,
+                targetBudgetWh: nil,
+                accumulatedWh: nil,
+                isWarmingUp: false
+            )
+            return (joules, summary)
+        }
+
+        // 2. 工况二：刚从有效电池使用切至插电的回溯保护期
+        if let carryover = recentCarryover,
+            isCarryoverActive(carryover, battery: energy?.battery, now: now)
+        {
+            let clampedAnchor = max(carryover.unplugTime, now.addingTimeInterval(-config.maxBatterySessionSeconds))
+            let useCarryoverBaseline =
+                now.timeIntervalSince(carryover.unplugTime) <= config.maxBatterySessionSeconds
+            let joules = computeProcessJoules(
+                samples: samples,
+                anchor: clampedAnchor,
+                now: now,
+                baselineSnapshot: useCarryoverBaseline ? carryover.baselineByProcess : nil
+            )
+            let summary = EnergyCycleSummary(
+                mode: .recentBatteryCarryover,
+                elapsedSeconds: max(0, now.timeIntervalSince(clampedAnchor)),
+                activeSeconds: activeDuration(since: clampedAnchor),
+                batteryDropPercent: carryover.dropPercent,
+                targetBudgetWh: nil,
+                accumulatedWh: nil,
+                isWarmingUp: false
+            )
+            return (joules, summary)
+        } else {
+            recentCarryover = nil
+        }
+
+        // 3. 工况三：长期插电（等效满电动态回溯）或台式 Mac（活跃时长回退）
+        let resolvedFullWh = energy?.battery?.fullChargeWattHours ?? lastKnownBatteryFullWh
+        let hasPowerData = powerSegments.contains { ($0.systemWh ?? 0) > 0 }
+        if let fullWh = resolvedFullWh, hasPowerData {
+            let targetWh = fullWh * config.budgetFraction
+            let window = resolveAdaptiveWindow(targetWh: targetWh, now: now)
+            let joules = computeProcessJoules(
+                samples: samples, anchor: window.anchor, now: now, baselineSnapshot: nil)
+            let summary = EnergyCycleSummary(
+                mode: .pluggedAdaptive,
+                elapsedSeconds: max(0, now.timeIntervalSince(window.anchor)),
+                activeSeconds: window.activeSeconds,
+                batteryDropPercent: nil,
+                targetBudgetWh: targetWh,
+                accumulatedWh: window.accumulatedWh,
+                isWarmingUp: window.isWarmingUp
+            )
+            return (joules, summary)
+        }
+
+        let fallback = resolveFallbackActiveWindow(now: now)
+        let joules = computeProcessJoules(
+            samples: samples, anchor: fallback.anchor, now: now, baselineSnapshot: nil)
+        let summary = EnergyCycleSummary(
+            mode: .pluggedActiveFallback,
+            elapsedSeconds: max(0, now.timeIntervalSince(fallback.anchor)),
+            activeSeconds: fallback.activeSeconds,
+            batteryDropPercent: nil,
+            targetBudgetWh: nil,
+            accumulatedWh: nil,
+            isWarmingUp: fallback.isWarmingUp
+        )
+        return (joules, summary)
+    }
+
+    private mutating func advanceTimeline(energy: SystemEnergyReading?, now: Date) -> TimeInterval {
+        if let fullWh = energy?.battery?.fullChargeWattHours {
+            lastKnownBatteryFullWh = fullWh
+        }
+        guard let prev = lastSampleTime else {
+            lastSampleTime = now
+            return 0
+        }
+        let rawDt = now.timeIntervalSince(prev)
+        lastSampleTime = now
+        guard rawDt > 0, rawDt <= config.sleepGapThreshold else {
+            return 0
+        }
+
+        let segmentWh: Double?
+        if let watts = energy?.systemPowerWatts, watts.isFinite, (0.5...500.0).contains(watts) {
+            segmentWh = watts * rawDt / 3_600.0
+        } else {
+            segmentWh = nil
+        }
+
+        if var last = powerSegments.last,
+            last.end == prev,
+            now.timeIntervalSince(last.start) <= config.checkpointInterval,
+            (last.systemWh != nil) == (segmentWh != nil)
+        {
+            last.end = now
+            last.activeSeconds += rawDt
+            if let addWh = segmentWh {
+                last.systemWh = (last.systemWh ?? 0) + addWh
+            }
+            powerSegments[powerSegments.count - 1] = last
+        } else {
+            powerSegments.append(
+                PowerSegment(start: prev, end: now, activeSeconds: rawDt, systemWh: segmentWh))
+        }
+
+        let cutoff = now.addingTimeInterval(-config.maxRetentionSeconds)
+        if let firstKeep = powerSegments.firstIndex(where: { $0.end > cutoff }), firstKeep > 0 {
+            powerSegments.removeFirst(firstKeep)
+        } else if powerSegments.allSatisfy({ $0.end <= cutoff }) {
+            powerSegments.removeAll(keepingCapacity: true)
+        }
+        return rawDt
+    }
+
+    private mutating func updatePowerState(
+        samples: [(id: ProcessID, totalEnergyNJ: UInt64)],
+        battery: BatteryTelemetry?,
+        dt: TimeInterval,
+        now: Date
+    ) {
+        guard let battery else {
+            currentBatterySession = nil
+            lastBriefPlug = nil
+            return
+        }
+
+        if !battery.externalConnected {
+            if var session = currentBatterySession {
+                session.lowestLevelPercent = min(session.lowestLevelPercent, battery.levelPercent)
+                session.activeDischargeSeconds += dt
+                currentBatterySession = session
+            } else if let glitch = lastBriefPlug,
+                now.timeIntervalSince(glitch.pluggedAt) <= config.briefPlugGlitchSeconds,
+                battery.levelPercent <= glitch.session.lowestLevelPercent + 1
+            {
+                // 电源线短时误碰（<= 60s 且电量未明显回升）平滑延续原电池周期。
+                var resumed = glitch.session
+                resumed.lowestLevelPercent = min(resumed.lowestLevelPercent, battery.levelPercent)
+                resumed.activeDischargeSeconds += dt
+                currentBatterySession = resumed
+                lastBriefPlug = nil
+            } else {
+                var baseline = [ProcessID: UInt64](minimumCapacity: samples.count)
+                for (id, nj) in samples {
+                    baseline[id] = nj
+                }
+                currentBatterySession = BatterySession(
+                    startTime: now,
+                    startLevelPercent: battery.levelPercent,
+                    lowestLevelPercent: battery.levelPercent,
+                    activeDischargeSeconds: 0,
+                    baselineByProcess: baseline
+                )
+                lastBriefPlug = nil
+            }
+            recentCarryover = nil
+        } else {
+            if let session = currentBatterySession {
+                let drop = max(0, session.startLevelPercent - session.lowestLevelPercent)
+                lastBriefPlug = (now, session)
+                if drop >= config.minCarryoverDropPercent
+                    || session.activeDischargeSeconds >= config.minCarryoverDischargeSeconds
+                {
+                    recentCarryover = CompletedBatteryCarryover(
+                        unplugTime: session.startTime,
+                        pluggedInAt: now,
+                        dropPercent: drop,
+                        activeDischargeSeconds: session.activeDischargeSeconds,
+                        baselineByProcess: session.baselineByProcess,
+                        startLevelPercent: session.startLevelPercent,
+                        lowestLevelPercent: session.lowestLevelPercent
+                    )
+                }
+                currentBatterySession = nil
+            } else if let glitch = lastBriefPlug,
+                now.timeIntervalSince(glitch.pluggedAt) > config.briefPlugGlitchSeconds
+            {
+                lastBriefPlug = nil
+            }
+        }
+    }
+
+    private func isCarryoverActive(
+        _ carryover: CompletedBatteryCarryover,
+        battery: BatteryTelemetry?,
+        now: Date
+    ) -> Bool {
+        guard now.timeIntervalSince(carryover.unplugTime) <= config.maxBatterySessionSeconds else {
+            return false
+        }
+        let pluggedElapsed = now.timeIntervalSince(carryover.pluggedInAt)
+        guard pluggedElapsed >= 0 else { return false }
+        if pluggedElapsed < config.carryoverBaseDuration {
+            return true
+        }
+        if let level = battery?.levelPercent, level < config.carryoverChargedLevel,
+            pluggedElapsed < config.carryoverChargingMaxDuration
+        {
+            return true
+        }
+        return false
+    }
+
+    private func resolveAdaptiveWindow(
+        targetWh: Double,
+        now: Date
+    ) -> (anchor: Date, activeSeconds: TimeInterval, accumulatedWh: Double, isWarmingUp: Bool) {
+        var accActive: TimeInterval = 0
+        var accWh: Double = 0
+        for seg in powerSegments.reversed() {
+            let segWh = seg.systemWh ?? 0
+            let nextActive = accActive + seg.activeSeconds
+            let nextWh = accWh + segWh
+
+            // 1. 超过最大活跃窗口（10h）时按活跃时长精确截断。
+            if nextActive >= config.maxAdaptiveActiveSeconds {
+                let needActive = max(0, config.maxAdaptiveActiveSeconds - accActive)
+                let frac = seg.activeSeconds > 0 ? min(1, needActive / seg.activeSeconds) : 1
+                let span = seg.end.timeIntervalSince(seg.start)
+                let anchor = seg.end.addingTimeInterval(-span * frac)
+                return (anchor, config.maxAdaptiveActiveSeconds, accWh + segWh * frac, false)
+            }
+
+            // 2. 已跨过最小活跃窗口（2h）且达到等效满电预算（0.85 * fullWh）。
+            if nextActive >= config.minAdaptiveActiveSeconds && nextWh >= targetWh {
+                let needActiveFrac: Double
+                if accActive < config.minAdaptiveActiveSeconds && seg.activeSeconds > 0 {
+                    needActiveFrac = (config.minAdaptiveActiveSeconds - accActive) / seg.activeSeconds
+                } else {
+                    needActiveFrac = 0
+                }
+                let needWhFrac: Double
+                if accWh < targetWh && segWh > 0 {
+                    needWhFrac = (targetWh - accWh) / segWh
+                } else {
+                    needWhFrac = 0
+                }
+                let frac = min(1, max(0, max(needActiveFrac, needWhFrac)))
+                let span = seg.end.timeIntervalSince(seg.start)
+                let anchor = seg.end.addingTimeInterval(-span * frac)
+                return (
+                    anchor,
+                    accActive + seg.activeSeconds * frac,
+                    accWh + segWh * frac,
+                    false
+                )
+            }
+
+            accActive = nextActive
+            accWh = nextWh
+        }
+        let anchor = startedAt ?? now
+        return (anchor, accActive, accWh, true)
+    }
+
+    private func resolveFallbackActiveWindow(
+        now: Date
+    ) -> (anchor: Date, activeSeconds: TimeInterval, isWarmingUp: Bool) {
+        var accActive: TimeInterval = 0
+        for seg in powerSegments.reversed() {
+            let nextActive = accActive + seg.activeSeconds
+            if nextActive >= config.fallbackActiveSeconds {
+                let needActive = max(0, config.fallbackActiveSeconds - accActive)
+                let frac = seg.activeSeconds > 0 ? min(1, needActive / seg.activeSeconds) : 1
+                let span = seg.end.timeIntervalSince(seg.start)
+                let anchor = seg.end.addingTimeInterval(-span * frac)
+                return (anchor, config.fallbackActiveSeconds, false)
+            }
+            accActive = nextActive
+        }
+        let anchor = startedAt ?? now
+        return (anchor, accActive, true)
+    }
+
+    private func activeDuration(since anchor: Date) -> TimeInterval {
+        var total: TimeInterval = 0
+        for seg in powerSegments.reversed() {
+            if seg.end <= anchor { break }
+            if seg.start >= anchor {
+                total += seg.activeSeconds
+            } else {
+                let span = seg.end.timeIntervalSince(seg.start)
+                let overlap = seg.end.timeIntervalSince(anchor)
+                let frac = span > 0 ? min(1, max(0, overlap / span)) : 0
+                total += seg.activeSeconds * frac
+                break
+            }
+        }
+        return total
+    }
+
+    private mutating func updateProcessHistory(
+        samples: [(id: ProcessID, totalEnergyNJ: UInt64)],
+        now: Date
+    ) {
+        let cutoff = now.addingTimeInterval(-config.maxRetentionSeconds)
+        var nextHistory = [ProcessID: [EnergyWindowTracker.Checkpoint]](minimumCapacity: samples.count)
+        for (id, currentNJ) in samples {
+            var history = processHistory[id] ?? []
+            if let last = history.last {
+                if now.timeIntervalSince(last.time) >= config.checkpointInterval {
+                    history.append(EnergyWindowTracker.Checkpoint(time: now, energyNJ: currentNJ))
+                }
+            } else {
+                history.append(EnergyWindowTracker.Checkpoint(time: now, energyNJ: currentNJ))
+            }
+            if let firstInside = history.firstIndex(where: { $0.time > cutoff }) {
+                let keepFrom = max(0, firstInside - 1)
+                if keepFrom > 0 { history.removeFirst(keepFrom) }
+            } else if history.count > 1 {
+                history = [history.last!]
+            }
+            nextHistory[id] = history
+        }
+        processHistory = nextHistory
+    }
+
+    private func computeProcessJoules(
+        samples: [(id: ProcessID, totalEnergyNJ: UInt64)],
+        anchor: Date,
+        now: Date,
+        baselineSnapshot: [ProcessID: UInt64]?
+    ) -> [ProcessID: Double] {
+        let effectiveStart = max(startedAt ?? now, anchor)
+        var results = [ProcessID: Double](minimumCapacity: samples.count)
+        for (id, currentNJ) in samples {
+            let procStart = Date(timeIntervalSince1970: Double(id.start) / 1_000_000.0)
+            if procStart >= effectiveStart {
+                results[id] = Double(currentNJ) / 1_000_000_000.0
+                continue
+            }
+            if let baseNJ = baselineSnapshot?[id] {
+                if now > effectiveStart {
+                    let delta = currentNJ >= baseNJ ? Double(currentNJ - baseNJ) : 0
+                    results[id] = delta / 1_000_000_000.0
+                }
+                continue
+            }
+            guard let history = processHistory[id],
+                let baseline = interpolateBaseline(in: history, cutoff: anchor, now: now, currentNJ: currentNJ)
+            else {
+                continue
+            }
+            let delta = max(0, Double(currentNJ) - baseline)
+            results[id] = delta / 1_000_000_000.0
+        }
+        return results
+    }
+
+    private func interpolateBaseline(
+        in history: [EnergyWindowTracker.Checkpoint],
+        cutoff: Date,
+        now: Date,
+        currentNJ: UInt64
+    ) -> Double? {
+        guard let first = history.first else { return nil }
+        if history.count == 1 && now.timeIntervalSince(first.time) <= 0 {
+            return nil
+        }
+        if first.time > cutoff {
+            return Double(first.energyNJ)
+        }
+        // 查找最后一个 <= cutoff 的点与下一个点做精确线性插值（支持任意动态 anchor，而非仅支持 history[0]）。
+        var lowerIdx = 0
+        for idx in 0..<history.count {
+            if history[idx].time <= cutoff {
+                lowerIdx = idx
+            } else {
+                break
+            }
+        }
+        let lower = history[lowerIdx]
+        if lowerIdx + 1 < history.count {
+            let upper = history[lowerIdx + 1]
+            return interpolate(from: lower, to: upper, at: cutoff)
+        }
+        if now > lower.time {
+            return interpolate(
+                from: lower,
+                to: EnergyWindowTracker.Checkpoint(time: now, energyNJ: currentNJ),
+                at: cutoff
+            )
+        }
+        return Double(lower.energyNJ)
+    }
+
+    private func interpolate(
+        from a: EnergyWindowTracker.Checkpoint,
+        to b: EnergyWindowTracker.Checkpoint,
+        at target: Date
+    ) -> Double {
         let span = b.time.timeIntervalSince(a.time)
         guard span > 0, b.energyNJ >= a.energyNJ else { return Double(a.energyNJ) }
         let ratio = min(1, max(0, target.timeIntervalSince(a.time) / span))

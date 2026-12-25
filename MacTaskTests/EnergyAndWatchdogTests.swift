@@ -237,24 +237,29 @@ struct EnergyAndWatchdogTests {
 
         let r1 = ProcessRow(
             id: ProcessID(pid: 10, start: 1), name: "Alpha", cpu: 30, memory: 100,
-            energyWatts: 2.5, energy1hJoules: 900, idleWakeupsPerSecond: 10)
+            energyWatts: 2.5, energy1hJoules: 900, energyCycleJoules: 4_800, idleWakeupsPerSecond: 10)
         let r2 = ProcessRow(
             id: ProcessID(pid: 20, start: 1), name: "Beta", cpu: 50, memory: 200,
-            energyWatts: 0.4, energy1hJoules: 2_400, idleWakeupsPerSecond: 80)
+            energyWatts: 0.4, energy1hJoules: 2_400, energyCycleJoules: 2_600, idleWakeupsPerSecond: 80)
         let r3 = ProcessRow(
             id: ProcessID(pid: 30, start: 1), name: "Gamma", cpu: nil, memory: nil,
-            energyWatts: nil, energy1hJoules: nil, idleWakeupsPerSecond: nil)
+            energyWatts: nil, energy1hJoules: nil, energyCycleJoules: nil, idleWakeupsPerSecond: nil)
         let snap = Snapshot(rows: [r2, r1, r3])
-        // 默认按 1h能耗降序排序，同时保留实时功耗排序。
-        #expect(EnergyOrder().column == .energy1h)
+        // 默认按本轮能耗降序排序，同时保留 1h 能耗与实时功耗排序。
+        #expect(EnergyOrder().column == .cycle)
+        #expect(snap.topEnergyCycle.map(\.id.pid) == [10, 20])
         #expect(snap.topEnergy.map(\.id.pid) == [20, 10])
         let instantOnlySnap = Snapshot(rows: [
             ProcessRow(id: ProcessID(pid: 1, start: 1), name: "Low", cpu: 1, memory: 1, energyWatts: 0.2),
             ProcessRow(id: ProcessID(pid: 2, start: 1), name: "High", cpu: 5, memory: 1, energyWatts: 2.2),
         ])
         #expect(instantOnlySnap.topEnergy.map(\.id.pid) == [2, 1])
+        #expect(instantOnlySnap.topEnergyCycle.map(\.id.pid) == [2, 1])
         #expect(snap.filteredEnergy(query: "alp", order: EnergyOrder()).map(\.id.pid) == [10])
-        #expect(snap.filteredEnergy(query: "", order: EnergyOrder()).map(\.id.pid) == [20, 10, 30])
+        #expect(snap.filteredEnergy(query: "", order: EnergyOrder()).map(\.id.pid) == [10, 20, 30])
+        #expect(
+            snap.filteredEnergy(query: "", order: EnergyOrder(column: .energy1h, ascending: false)).map(\.id.pid)
+                == [20, 10, 30])
         #expect(
             snap.filteredEnergy(query: "", order: EnergyOrder(column: .energy, ascending: false)).map(\.id.pid)
                 == [10, 20, 30])
@@ -321,11 +326,13 @@ struct EnergyAndWatchdogTests {
         let selfRow = try #require(s2.rows.first { $0.id.pid == getpid() })
         #expect(selfRow.energyWatts != nil)
         #expect(selfRow.energy1hJoules != nil)
+        #expect(selfRow.energyCycleJoules != nil)
         #expect(selfRow.idleWakeupsPerSecond != nil)
         #expect(selfRow.executablePath != nil)
         #expect(s2.energyWindowSeconds > 0)
+        #expect(s2.energyCycleSummary != nil)
 
-        // 能耗色板（含 1h 累计能耗热度色）、守护色与动态量程曲线。
+        // 能耗色板（含 1h 与本轮自适应热度色）、守护色与动态量程曲线。
         #expect(LoadLevel.forProcessEnergy(nil) == .normal)
         #expect(LoadLevel.forProcessEnergy(0.2) == .normal)
         #expect(LoadLevel.forProcessEnergy(1.5) == .elevated)
@@ -334,6 +341,10 @@ struct EnergyAndWatchdogTests {
         #expect(LoadLevel.forProcessEnergy1h(100) == .normal)
         #expect(LoadLevel.forProcessEnergy1h(1_000) == .elevated)
         #expect(LoadLevel.forProcessEnergy1h(4_000) == .critical)
+        #expect(LoadLevel.forProcessEnergyCycle(nil, activeSeconds: 7_200) == .normal)
+        #expect(LoadLevel.forProcessEnergyCycle(1_000, activeSeconds: 14_400) == .normal)
+        #expect(LoadLevel.forProcessEnergyCycle(3_200, activeSeconds: 14_400) == .elevated)
+        #expect(LoadLevel.forProcessEnergyCycle(15_000, activeSeconds: 14_400) == .critical)
         for scheme in [ColorScheme.light, .dark] {
             for level in [LoadLevel.normal, .elevated, .critical] {
                 _ = Theme.energyAccent(level: level, scheme: scheme)
@@ -349,6 +360,11 @@ struct EnergyAndWatchdogTests {
             #expect(Theme.processEnergy1hAccent(for: 100, scheme: scheme) != nil)
             #expect(Theme.processEnergy1hAccent(for: 1_000, scheme: scheme) != nil)
             #expect(Theme.processEnergy1hAccent(for: 4_000, scheme: scheme) != nil)
+            #expect(Theme.processEnergyCycleAccent(for: nil, activeSeconds: 7_200, scheme: scheme) == nil)
+            #expect(Theme.processEnergyCycleAccent(for: 50, activeSeconds: 7_200, scheme: scheme) == nil)
+            #expect(Theme.processEnergyCycleAccent(for: 500, activeSeconds: 7_200, scheme: scheme) != nil)
+            #expect(Theme.processEnergyCycleAccent(for: 2_000, activeSeconds: 7_200, scheme: scheme) != nil)
+            #expect(Theme.processEnergyCycleAccent(for: 8_000, activeSeconds: 7_200, scheme: scheme) != nil)
         }
         #expect(Theme.processEnergyNSColor(for: nil) == nil)
         #expect(Theme.processEnergyNSColor(for: 0.01) == nil)
@@ -360,6 +376,11 @@ struct EnergyAndWatchdogTests {
         #expect(Theme.processEnergy1hNSColor(for: 100) == NSColor.systemGreen)
         #expect(Theme.processEnergy1hNSColor(for: 1_000) == NSColor.systemOrange)
         #expect(Theme.processEnergy1hNSColor(for: 4_000) == NSColor.systemRed)
+        #expect(Theme.processEnergyCycleNSColor(for: nil, activeSeconds: 7_200) == nil)
+        #expect(Theme.processEnergyCycleNSColor(for: 50, activeSeconds: 7_200) == nil)
+        #expect(Theme.processEnergyCycleNSColor(for: 500, activeSeconds: 7_200) == NSColor.systemGreen)
+        #expect(Theme.processEnergyCycleNSColor(for: 2_000, activeSeconds: 7_200) == NSColor.systemOrange)
+        #expect(Theme.processEnergyCycleNSColor(for: 8_000, activeSeconds: 7_200) == NSColor.systemRed)
 
         let now = Date(timeIntervalSince1970: 2000)
         let scaled = SparklineMath.scaledPoints(
@@ -401,7 +422,280 @@ struct EnergyAndWatchdogTests {
         #expect(monitor.section == .watchdog && !monitor.section.supportsProcessSelection)
         monitor.locate(target, preferEnergy: true)
         #expect(monitor.section == .energy)
+        #expect(monitor.energyOrder.column == .cycle)
         #expect(monitor.selection == target.id)
+        monitor.locate(target, preferEnergy: true, energyColumn: .energy1h)
+        #expect(monitor.energyOrder.column == .energy1h)
+    }
+
+    @Test func energyCycleTrackerHandlesBatteryCarryoverAdaptiveBudgetAndSleep() throws {
+        // 1) 电池满电容量计算与短时长格式化边界。
+        let bat60Wh = BatteryTelemetry(
+            levelPercent: 80, isCharging: false, externalConnected: false,
+            adapterWatts: nil, adapterName: nil, systemPowerInWatts: nil,
+            batteryPowerWatts: -12.0, systemLoadWatts: 12.0, timeRemainingMinutes: 240,
+            cycleCount: 30, healthPercent: 98,
+            rawCurrentCapacityMAh: 4_000, nominalMaxCapacityMAh: 5_000, voltageMV: 12_000)
+        #expect(bat60Wh.fullChargeWattHours == 60.0)
+        let outOfRangeBat = BatteryTelemetry(
+            levelPercent: 80, isCharging: false, externalConnected: false,
+            adapterWatts: nil, adapterName: nil, systemPowerInWatts: nil,
+            batteryPowerWatts: nil, systemLoadWatts: nil, timeRemainingMinutes: nil,
+            cycleCount: nil, healthPercent: nil,
+            rawCurrentCapacityMAh: 100, nominalMaxCapacityMAh: 500, voltageMV: 10_000)
+        #expect(outOfRangeBat.fullChargeWattHours == nil)
+        #expect(EnergyFormat.shortDuration(20) == "<1m")
+        #expect(EnergyFormat.shortDuration(1_680) == "28m")
+        #expect(EnergyFormat.shortDuration(7_200) == "2h")
+        #expect(EnergyFormat.shortDuration(11_700) == "3h 15m")
+
+        func makeReading(
+            watts: Double?,
+            external: Bool?,
+            level: Int = 80,
+            isCharging: Bool = false,
+            maxMAh: Int = 5_000
+        ) -> SystemEnergyReading {
+            let battery: BatteryTelemetry? = external.map { ext in
+                BatteryTelemetry(
+                    levelPercent: level, isCharging: isCharging, externalConnected: ext,
+                    adapterWatts: ext ? 67 : nil, adapterName: nil,
+                    systemPowerInWatts: ext ? watts : nil,
+                    batteryPowerWatts: ext ? nil : watts.map { -$0 },
+                    systemLoadWatts: watts, timeRemainingMinutes: nil,
+                    cycleCount: 50, healthPercent: 98,
+                    rawCurrentCapacityMAh: maxMAh * level / 100,
+                    nominalMaxCapacityMAh: maxMAh, voltageMV: 12_000)
+            }
+            return SystemEnergyReading.compose(
+                smcSystemWatts: watts, smcAdapterWatts: nil, battery: battery,
+                thermalState: .nominal, isLowPowerModeEnabled: false)
+        }
+
+        // 2) 工况一（电池模式）+ 短时插电误碰续接 + 合盖休眠不断档 + 工况二（刚插电回溯保护）。
+        var tracker = EnergyCycleTracker()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        let oldProc = ProcessID(pid: 10, start: Int64((t0.timeIntervalSince1970 - 3_600) * 1_000_000))
+        let freshProc = ProcessID(pid: 20, start: Int64((t0.timeIntervalSince1970 + 720) * 1_000_000))
+
+        // 初始插电 10 分钟
+        _ = tracker.record(
+            samples: [(oldProc, 100_000_000_000)],
+            energy: makeReading(watts: 15, external: true, level: 100),
+            now: t0
+        )
+        let pluggedWarm = tracker.record(
+            samples: [(oldProc, 109_000_000_000)],
+            energy: makeReading(watts: 15, external: true, level: 100),
+            now: t0.addingTimeInterval(600)
+        )
+        // 连续推进 10 分钟（> 5m sleep gap 不应计为连续，故用 120s 步进）
+        #expect(pluggedWarm.summary.mode == .pluggedActiveFallback)
+
+        // t1 = t0 + 600s 拔掉电源（电量 100%）
+        let tUnplug = t0.addingTimeInterval(660)
+        let unplugFrame = tracker.record(
+            samples: [(oldProc, 110_000_000_000)],
+            energy: makeReading(watts: 18, external: false, level: 100),
+            now: tUnplug
+        )
+        #expect(unplugFrame.summary.mode == .onBattery)
+        #expect(unplugFrame.joules[oldProc] == nil)
+        #expect(unplugFrame.summary.compactBadge.contains("拔电"))
+        #expect(unplugFrame.summary.footerDescription.contains("拔电以来"))
+        #expect(unplugFrame.summary.columnTooltip.contains("电池供电"))
+
+        // 拔电后连续运行 3 小时（每 2 分钟打点），电量从 100% 掉到 12%，中间模拟 30 秒插电误碰与 1 小时合盖休眠。
+        var curTime = tUnplug
+        var oldNJ: UInt64 = 110_000_000_000
+        for step in 1...45 {
+            curTime = curTime.addingTimeInterval(120)
+            oldNJ += 2_000_000_000  // 每 2 分钟 2 J
+            let lvl = max(12, 100 - step)
+            _ = tracker.record(
+                samples: [(oldProc, oldNJ), (freshProc, 5_000_000_000)],
+                energy: makeReading(watts: 20, external: false, level: lvl),
+                now: curTime
+            )
+        }
+        // 短时插电误碰 30 秒后重新拔电：应平滑延续原电池周期，不丢失已记录掉电和基线。
+        curTime = curTime.addingTimeInterval(30)
+        _ = tracker.record(
+            samples: [(oldProc, oldNJ), (freshProc, 5_000_000_000)],
+            energy: makeReading(watts: 20, external: true, level: 55, isCharging: true),
+            now: curTime
+        )
+        curTime = curTime.addingTimeInterval(30)
+        let resumedBat = tracker.record(
+            samples: [(oldProc, oldNJ + 1_000_000_000), (freshProc, 5_000_000_000)],
+            energy: makeReading(watts: 20, external: false, level: 54),
+            now: curTime
+        )
+        oldNJ += 1_000_000_000
+        #expect(resumedBat.summary.mode == .onBattery)
+        #expect(resumedBat.summary.batteryDropPercent == 46)
+        #expect(abs((resumedBat.joules[oldProc] ?? 0) - 91.0) < 0.01)
+
+        // 合盖休眠 1 小时：不清空拔电基线快照，也不把休眠计入活跃放电时长。
+        tracker.handleSleepInterruption()
+        curTime = curTime.addingTimeInterval(3_600)
+        let afterWake = tracker.record(
+            samples: [(oldProc, oldNJ + 4_000_000_000), (freshProc, 9_000_000_000)],
+            energy: makeReading(watts: 20, external: false, level: 12),
+            now: curTime
+        )
+        oldNJ += 4_000_000_000
+        #expect(afterWake.summary.mode == .onBattery)
+        #expect(afterWake.summary.batteryDropPercent == 88)
+        #expect(abs((afterWake.joules[oldProc] ?? 0) - 95.0) < 0.01)
+        #expect(abs((afterWake.joules[freshProc] ?? 0) - 9.0) < 0.01)
+        #expect(afterWake.summary.footerDescription.contains("掉电 88%"))
+
+        // 此时插上充电器（刚结束高掉电周期）：进入回溯保护期 .recentBatteryCarryover！
+        let tPlugBack = curTime.addingTimeInterval(120)
+        oldNJ += 5_000_000_000
+        let carryoverStart = tracker.record(
+            samples: [(oldProc, oldNJ), (freshProc, 10_000_000_000)],
+            energy: makeReading(watts: 18, external: true, level: 15, isCharging: true),
+            now: tPlugBack
+        )
+        #expect(carryoverStart.summary.mode == .recentBatteryCarryover)
+        #expect(carryoverStart.summary.batteryDropPercent == 88)
+        #expect(abs((carryoverStart.joules[oldProc] ?? 0) - 100.0) < 0.01)
+        #expect(carryoverStart.summary.compactBadge.contains("上轮拔电"))
+        #expect(carryoverStart.summary.footerDescription.contains("曾掉电 88%"))
+        #expect(carryoverStart.summary.columnTooltip.contains("上轮拔电"))
+
+        // 插电 2.5 小时但电量仅 75%（< 90% 且 < 3h）：仍在回溯保护期。
+        var plugTime = tPlugBack
+        for _ in 1...75 {
+            plugTime = plugTime.addingTimeInterval(120)
+            oldNJ += 1_000_000_000
+            _ = tracker.record(
+                samples: [(oldProc, oldNJ)],
+                energy: makeReading(watts: 17, external: true, level: 75, isCharging: true),
+                now: plugTime
+            )
+        }
+        let stillCarryover = tracker.record(
+            samples: [(oldProc, oldNJ)],
+            energy: makeReading(watts: 17, external: true, level: 75, isCharging: true),
+            now: plugTime.addingTimeInterval(60)
+        )
+        #expect(stillCarryover.summary.mode == .recentBatteryCarryover)
+
+        // 电量充到 92% 且插电已满 2h+：自动退出保护期，切入工况三 .pluggedAdaptive（等效满电动态窗）。
+        let exitedCarryover = tracker.record(
+            samples: [(oldProc, oldNJ)],
+            energy: makeReading(watts: 17, external: true, level: 92, isCharging: false),
+            now: plugTime.addingTimeInterval(120)
+        )
+        #expect(exitedCarryover.summary.mode == .pluggedAdaptive)
+
+        // 3) 工况三（插电等效满电动态窗）：验证高负载收紧、极高负载夹紧 2h、低负载夹紧 10h。
+        // 60 Wh 电池 * 0.85 = 51 Wh 预算：
+        // 3a. 持续 17 W：51 / 17 = 3.0 小时。
+        var adaptiveTracker = EnergyCycleTracker()
+        let a0 = Date(timeIntervalSince1970: 2_000_000)
+        let worker = ProcessID(pid: 55, start: Int64((a0.timeIntervalSince1970 - 36_000) * 1_000_000))
+        var aNow = a0
+        var workerNJ: UInt64 = 0
+        _ = adaptiveTracker.record(
+            samples: [(worker, workerNJ)],
+            energy: makeReading(watts: 17, external: true, level: 100),
+            now: aNow
+        )
+        // 推进 5 小时（150 步 × 2 分钟），每分钟消耗 1 J（每小时 60 J）
+        var lastAdaptive = adaptiveTracker.record(
+            samples: [(worker, workerNJ)],
+            energy: makeReading(watts: 17, external: true, level: 100),
+            now: aNow
+        )
+        for _ in 1...150 {
+            aNow = aNow.addingTimeInterval(120)
+            workerNJ += 2_000_000_000
+            lastAdaptive = adaptiveTracker.record(
+                samples: [(worker, workerNJ)],
+                energy: makeReading(watts: 17, external: true, level: 100),
+                now: aNow
+            )
+        }
+        #expect(lastAdaptive.summary.mode == .pluggedAdaptive)
+        #expect(!lastAdaptive.summary.isWarmingUp)
+        #expect(abs(lastAdaptive.summary.activeSeconds - 3 * 3_600) < 120)
+        #expect(abs((lastAdaptive.joules[worker] ?? 0) - 180.0) < 3.0)
+        #expect(lastAdaptive.summary.compactBadge.contains("近 3h"))
+        #expect(lastAdaptive.summary.footerDescription.contains("等效满电动态窗"))
+        #expect(lastAdaptive.summary.columnTooltip.contains("51 Wh"))
+
+        // 3b. 极高负载（45 W）：不到 2 小时就耗完 51 Wh，必须夹紧到最小 2 小时活跃窗。
+        var hotTracker = EnergyCycleTracker()
+        var hNow = a0
+        var hNJ: UInt64 = 0
+        _ = hotTracker.record(
+            samples: [(worker, hNJ)], energy: makeReading(watts: 45, external: true, level: 100), now: hNow)
+        var hotResult = hotTracker.record(
+            samples: [(worker, hNJ)], energy: makeReading(watts: 45, external: true, level: 100), now: hNow)
+        for _ in 1...90 {
+            hNow = hNow.addingTimeInterval(120)
+            hNJ += 2_000_000_000
+            hotResult = hotTracker.record(
+                samples: [(worker, hNJ)], energy: makeReading(watts: 45, external: true, level: 100), now: hNow)
+        }
+        #expect(hotResult.summary.mode == .pluggedAdaptive && !hotResult.summary.isWarmingUp)
+        #expect(abs(hotResult.summary.activeSeconds - 2 * 3_600) < 120)
+
+        // 3c. 极低负载（3 W）：推进 11 小时仅消耗 33 Wh < 51 Wh，必须夹紧到最大 10 小时活跃窗。
+        var idleTracker = EnergyCycleTracker()
+        var iNow = a0
+        var iNJ: UInt64 = 0
+        _ = idleTracker.record(
+            samples: [(worker, iNJ)], energy: makeReading(watts: 3, external: true, level: 100), now: iNow)
+        var idleResult = idleTracker.record(
+            samples: [(worker, iNJ)], energy: makeReading(watts: 3, external: true, level: 100), now: iNow)
+        for _ in 1...330 {
+            iNow = iNow.addingTimeInterval(120)
+            iNJ += 1_000_000_000
+            idleResult = idleTracker.record(
+                samples: [(worker, iNJ)], energy: makeReading(watts: 3, external: true, level: 100), now: iNow)
+        }
+        #expect(idleResult.summary.mode == .pluggedAdaptive && !idleResult.summary.isWarmingUp)
+        #expect(abs(idleResult.summary.activeSeconds - 10 * 3_600) < 120)
+
+        // 4) 台式 Mac（无电池）：进入 .pluggedActiveFallback，预热后稳定在 6h 活跃使用（剔除休眠）。
+        var desktopTracker = EnergyCycleTracker()
+        var dNow = a0
+        var dNJ: UInt64 = 0
+        _ = desktopTracker.record(
+            samples: [(worker, dNJ)], energy: makeReading(watts: 25, external: nil), now: dNow)
+        dNow = dNow.addingTimeInterval(120)
+        dNJ += 2_000_000_000
+        let desktopWarm = desktopTracker.record(
+            samples: [(worker, dNJ)], energy: makeReading(watts: 25, external: nil), now: dNow)
+        #expect(desktopWarm.summary.mode == .pluggedActiveFallback && desktopWarm.summary.isWarmingUp)
+        #expect(desktopWarm.summary.compactBadge.contains("已采"))
+        #expect(desktopWarm.summary.columnTooltip.contains("6h"))
+
+        // 推进 7 小时活跃（中间含 2 小时休眠断层）
+        for step in 1...210 {
+            if step == 100 {
+                desktopTracker.handleSleepInterruption()
+                dNow = dNow.addingTimeInterval(7_200)
+            } else {
+                dNow = dNow.addingTimeInterval(120)
+            }
+            dNJ += 2_000_000_000
+            _ = desktopTracker.record(
+                samples: [(worker, dNJ)], energy: makeReading(watts: 25, external: nil), now: dNow)
+        }
+        let desktopSteady = desktopTracker.record(
+            samples: [(worker, dNJ)], energy: makeReading(watts: 25, external: nil), now: dNow)
+        #expect(desktopSteady.summary.mode == .pluggedActiveFallback && !desktopSteady.summary.isWarmingUp)
+        #expect(abs(desktopSteady.summary.activeSeconds - 6 * 3_600) < 180)
+        #expect(desktopSteady.summary.footerDescription.contains("活跃使用"))
+
+        desktopTracker.reset()
+        #expect(desktopTracker.startedAt == nil)
     }
 
     // MARK: - CPU 守护引擎、匹配、重启、自定义命令、熔断与通知

@@ -493,14 +493,14 @@ final class Monitor: NSObject {
         }
     }
 
-    func locate(_ row: ProcessRow, preferEnergy: Bool = false) {
+    func locate(_ row: ProcessRow, preferEnergy: Bool = false, energyColumn: EnergyColumn = .cycle) {
         guard let current = snapshot.rows.first(where: { $0.id == row.id }) else {
             notice = snapshot.processError ?? "该进程已退出"
             return
         }
         if preferEnergy {
             section = .energy
-            energyOrder = EnergyOrder()
+            energyOrder = EnergyOrder(column: energyColumn)
         } else if !section.isProcessList {
             section = .cpu
         }

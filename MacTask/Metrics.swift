@@ -34,6 +34,7 @@ struct ProcessRow: Identifiable, Equatable, Sendable {
     let memory: UInt64?
     let energyWatts: Double?
     let energy1hJoules: Double?
+    let energyCycleJoules: Double?
     let idleWakeupsPerSecond: Double?
     let executablePath: String?
 
@@ -44,6 +45,7 @@ struct ProcessRow: Identifiable, Equatable, Sendable {
         memory: UInt64?,
         energyWatts: Double? = nil,
         energy1hJoules: Double? = nil,
+        energyCycleJoules: Double? = nil,
         idleWakeupsPerSecond: Double? = nil,
         executablePath: String? = nil
     ) {
@@ -53,6 +55,7 @@ struct ProcessRow: Identifiable, Equatable, Sendable {
         self.memory = memory
         self.energyWatts = energyWatts
         self.energy1hJoules = energy1hJoules
+        self.energyCycleJoules = energyCycleJoules
         self.idleWakeupsPerSecond = idleWakeupsPerSecond
         self.executablePath = executablePath
     }
@@ -90,6 +93,7 @@ enum Column: String, CaseIterable {
 
 enum EnergyColumn: String, CaseIterable {
     case name = "进程名称"
+    case cycle = "本轮能耗"
     case energy1h = "1h能耗"
     case energy = "实时功耗"
     case wakeups = "空闲唤醒"
@@ -118,7 +122,7 @@ struct ProcessOrder: Equatable {
 }
 
 struct EnergyOrder: Equatable {
-    var column: EnergyColumn = .energy1h
+    var column: EnergyColumn = .cycle
     var ascending = false
 
     func precedes(_ lhs: ProcessRow, _ rhs: ProcessRow) -> Bool {
@@ -129,6 +133,7 @@ struct EnergyOrder: Equatable {
             return ascending ? a < b : a > b
         }
         switch column {
+        case .cycle: return compare(lhs.energyCycleJoules, rhs.energyCycleJoules)
         case .energy1h: return compare(lhs.energy1hJoules, rhs.energy1hJoules)
         case .energy: return compare(lhs.energyWatts, rhs.energyWatts)
         case .wakeups: return compare(lhs.idleWakeupsPerSecond, rhs.idleWakeupsPerSecond)
@@ -146,6 +151,7 @@ struct Snapshot: Sendable {
     var disk: Capacity?
     var energy: SystemEnergyReading?
     var energyWindowSeconds: TimeInterval = 0
+    var energyCycleSummary: EnergyCycleSummary?
     var rows: [ProcessRow] = []
     var warnings: [String] = []
     var processError: String?
@@ -159,6 +165,14 @@ struct Snapshot: Sendable {
         }
         let withInstant = rows.filter { $0.energyWatts != nil }
         return Array(withInstant.sorted(by: EnergyOrder(column: .energy).precedes).prefix(5))
+    }
+
+    var topEnergyCycle: [ProcessRow] {
+        let withCycle = rows.filter { $0.energyCycleJoules != nil }
+        if !withCycle.isEmpty {
+            return Array(withCycle.sorted(by: EnergyOrder(column: .cycle).precedes).prefix(5))
+        }
+        return topEnergy
     }
 
     func filtered(query: String, order: ProcessOrder) -> [ProcessRow] {

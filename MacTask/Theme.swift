@@ -48,6 +48,14 @@ enum LoadLevel: Equatable, Sendable {
         if joules >= 720 { return .elevated }
         return .normal
     }
+
+    static func forProcessEnergyCycle(_ joules: Double?, activeSeconds: TimeInterval) -> LoadLevel {
+        guard let joules else { return .normal }
+        let scale = max(1.0, min(6.0, activeSeconds / 3_600.0))
+        if joules >= 3_600 * scale { return .critical }
+        if joules >= 720 * scale { return .elevated }
+        return .normal
+    }
 }
 
 struct GradientPair: Equatable, Sendable {
@@ -235,6 +243,30 @@ enum Theme {
     static func processEnergy1hNSColor(for joules: Double?) -> NSColor? {
         guard let joules, joules >= 36 else { return nil }
         switch LoadLevel.forProcessEnergy1h(joules) {
+        case .critical: return NSColor.systemRed
+        case .elevated: return NSColor.systemOrange
+        case .normal: return NSColor.systemGreen
+        }
+    }
+
+    static func processEnergyCycleAccent(
+        for joules: Double?,
+        activeSeconds: TimeInterval,
+        scheme: ColorScheme
+    ) -> Color? {
+        let scale = max(1.0, min(6.0, activeSeconds / 3_600.0))
+        guard let joules, joules >= 36 * scale else { return nil }
+        switch LoadLevel.forProcessEnergyCycle(joules, activeSeconds: activeSeconds) {
+        case .critical: return scheme == .dark ? Color(hex: 0xF87171) : Color(hex: 0xDC2626)
+        case .elevated: return scheme == .dark ? Color(hex: 0xFBBF24) : Color(hex: 0xD97706)
+        case .normal: return scheme == .dark ? Color(hex: 0x34D399) : Color(hex: 0x059669)
+        }
+    }
+
+    static func processEnergyCycleNSColor(for joules: Double?, activeSeconds: TimeInterval) -> NSColor? {
+        let scale = max(1.0, min(6.0, activeSeconds / 3_600.0))
+        guard let joules, joules >= 36 * scale else { return nil }
+        switch LoadLevel.forProcessEnergyCycle(joules, activeSeconds: activeSeconds) {
         case .critical: return NSColor.systemRed
         case .elevated: return NSColor.systemOrange
         case .normal: return NSColor.systemGreen

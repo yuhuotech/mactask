@@ -3,7 +3,8 @@ import SwiftUI
 
 private enum MenuTopMode: String, CaseIterable {
     case cpu = "CPU"
-    case energy = "能耗"
+    case energy1h = "1h"
+    case energyCycle = "本轮"
 }
 
 private enum UpdateBannerLayoutKind: Equatable {
@@ -319,7 +320,18 @@ private struct MenuTopProcessesSection: View {
             topMode == .cpu
             ? Theme.metricAccent(.cpu, scheme: scheme)
             : Theme.energyAccent(level: .normal, scheme: scheme)
-        let rows = topMode == .cpu ? snapshot.top : snapshot.topEnergy
+        let rows: [ProcessRow] =
+            switch topMode {
+            case .cpu: snapshot.top
+            case .energy1h: snapshot.topEnergy
+            case .energyCycle: snapshot.topEnergyCycle
+            }
+        let sectionTitle: String =
+            switch topMode {
+            case .cpu: "CPU 占用最高"
+            case .energy1h: "1h能耗最高"
+            case .energyCycle: "本轮能耗最高"
+            }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 IconBadge(
@@ -328,10 +340,16 @@ private struct MenuTopProcessesSection: View {
                     size: 20,
                     iconSize: 10
                 )
-                Text(topMode == .cpu ? "CPU 占用最高" : "1h能耗最高")
+                Text(sectionTitle)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
-                Spacer()
+                    .lineLimit(1)
+                    .help(
+                        topMode == .energyCycle
+                            ? (snapshot.energyCycleSummary?.columnTooltip ?? "按本轮动态能耗排行")
+                            : sectionTitle
+                    )
+                Spacer(minLength: 4)
                 HStack(spacing: 2) {
                     ForEach(MenuTopMode.allCases, id: \.self) { mode in
                         let selected = topMode == mode
@@ -345,7 +363,7 @@ private struct MenuTopProcessesSection: View {
                             Text(mode.rawValue)
                                 .font(.system(size: 10, weight: selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? modeAccent : .secondary)
-                                .padding(.horizontal, 7)
+                                .padding(.horizontal, 6.5)
                                 .padding(.vertical, 2.5)
                                 .background(
                                     selected ? modeAccent.opacity(scheme == .dark ? 0.22 : 0.13) : .clear,
@@ -379,8 +397,15 @@ private struct MenuTopProcessesSection: View {
                     // 按固定槽位索引就地更新前 5 行，避免进程名次波动时反复销毁重建 Button/HoverResponder/Meter 视图节点。
                     ForEach(0..<rows.count, id: \.self) { index in
                         let row = rows[index]
-                        MenuProcessRow(row: row, mode: topMode) {
-                            monitor.locate(row, preferEnergy: topMode == .energy)
+                        MenuProcessRow(row: row, mode: topMode, cycleSummary: snapshot.energyCycleSummary) {
+                            switch topMode {
+                            case .cpu:
+                                monitor.locate(row, preferEnergy: false)
+                            case .energy1h:
+                                monitor.locate(row, preferEnergy: true, energyColumn: .energy1h)
+                            case .energyCycle:
+                                monitor.locate(row, preferEnergy: true, energyColumn: .cycle)
+                            }
                             onOpenMain()
                         }
                     }
@@ -497,6 +522,7 @@ private struct MenuRingTile: View {
 private struct MenuProcessRow: View {
     let row: ProcessRow
     let mode: MenuTopMode
+    let cycleSummary: EnergyCycleSummary?
     let action: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -514,7 +540,37 @@ private struct MenuProcessRow: View {
                     Theme.metricGradient(.cpu, level: level, scheme: scheme),
                     Theme.processCPUAccent(for: cpu, scheme: scheme)
                 )
-            case .energy:
+            case .energy1h:
+                if let joules = row.energy1hJoules {
+                    let level = LoadLevel.forProcessEnergy1h(joules)
+                    return (
+                        min(1, joules / 3_600.0),
+                        EnergyFormat.wattHours(fromJoules: joules),
+                        Theme.energyGradient(level: level, scheme: scheme),
+                        Theme.processEnergy1hAccent(for: joules, scheme: scheme)
+                    )
+                }
+                guard let watts = row.energyWatts else { return nil }
+                let level = LoadLevel.forProcessEnergy(watts)
+                return (
+                    min(1, watts / 5.0),
+                    EnergyFormat.processWatts(watts),
+                    Theme.energyGradient(level: level, scheme: scheme),
+                    Theme.processEnergyAccent(for: watts, scheme: scheme)
+                )
+            case .energyCycle:
+                let activeSeconds = cycleSummary?.activeSeconds ?? 0
+                if let joules = row.energyCycleJoules {
+                    let scale = max(1.0, min(6.0, activeSeconds / 3_600.0))
+                    let level = LoadLevel.forProcessEnergyCycle(joules, activeSeconds: activeSeconds)
+                    return (
+                        min(1, joules / (3_600.0 * scale)),
+                        EnergyFormat.wattHours(fromJoules: joules),
+                        Theme.energyGradient(level: level, scheme: scheme),
+                        Theme.processEnergyCycleAccent(
+                            for: joules, activeSeconds: activeSeconds, scheme: scheme)
+                    )
+                }
                 if let joules = row.energy1hJoules {
                     let level = LoadLevel.forProcessEnergy1h(joules)
                     return (
@@ -584,12 +640,19 @@ private struct MenuProcessRow: View {
     }
 
     private var rowHelpText: String {
-        if mode == .energy {
+        switch mode {
+        case .cpu:
+            return "定位到 \(row.name) · PID \(row.id.pid)"
+        case .energy1h:
             let h1 = row.energy1hJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
             let instant = row.energyWatts.map(EnergyFormat.processWatts) ?? "—"
             return "定位到 \(row.name) · PID \(row.id.pid) · 1h能耗 \(h1) · 实时 \(instant)"
+        case .energyCycle:
+            let cycle = row.energyCycleJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
+            let h1 = row.energy1hJoules.map(EnergyFormat.wattHours(fromJoules:)) ?? "—"
+            let scope = cycleSummary.map { "（\($0.compactBadge)）" } ?? ""
+            return "定位到 \(row.name) · PID \(row.id.pid) · 本轮能耗 \(cycle)\(scope) · 1h \(h1)"
         }
-        return "定位到 \(row.name) · PID \(row.id.pid)"
     }
 }
 
