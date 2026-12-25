@@ -146,8 +146,9 @@ struct EnergyTable: NSViewRepresentable {
     let selection: ProcessID?
     let reveal: ProcessID?
     let order: EnergyOrder
+    var actions: ProcessRowActions? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator(monitor: monitor) }
+    func makeCoordinator() -> Coordinator { Coordinator(monitor: monitor, actions: actions) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -204,6 +205,9 @@ struct EnergyTable: NSViewRepresentable {
         }
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
+        context.coordinator.attachMenu(to: table)
         scroll.documentView = table
         return scroll
     }
@@ -211,6 +215,7 @@ struct EnergyTable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
         let coordinator = context.coordinator
+        coordinator.actions = actions
         coordinator.updating = true
         defer { coordinator.updating = false }
         if table.sortDescriptors.first?.key != order.column.rawValue
@@ -248,10 +253,30 @@ struct EnergyTable: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let monitor: Monitor
+        var actions: ProcessRowActions? {
+            didSet { menuDelegate.actions = actions }
+        }
         var rows: [ProcessRow] = []
         var updating = false
+        private let menuDelegate = ProcessTableMenuDelegate()
 
-        init(monitor: Monitor) { self.monitor = monitor }
+        init(monitor: Monitor, actions: ProcessRowActions?) {
+            self.monitor = monitor
+            self.actions = actions
+            super.init()
+            menuDelegate.actions = actions
+            menuDelegate.rowsProvider = { [weak self] in self?.rows ?? [] }
+        }
+
+        func attachMenu(to table: NSTableView) {
+            menuDelegate.attach(to: table)
+        }
+
+        @objc func handleDoubleClick(_ sender: NSTableView) {
+            let rowIndex = sender.clickedRow
+            guard rowIndex >= 0, rows.indices.contains(rowIndex) else { return }
+            actions?.onOpenApp(rows[rowIndex], nil)
+        }
 
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 

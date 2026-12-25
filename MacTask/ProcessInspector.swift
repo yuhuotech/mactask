@@ -2,6 +2,44 @@ import AppKit
 import Darwin
 import Foundation
 
+struct ProcessAppTarget: Equatable, Sendable {
+    let name: String
+    let bundlePath: String?
+    let runningPID: Int32?
+    let isCurrentApp: Bool
+
+    var canSwitchExternally: Bool { !isCurrentApp }
+}
+
+enum ProcessAppOpenResult: Equatable, Sendable {
+    case opened(String)
+    case alreadyCurrentApp(String)
+    case noAssociatedApp
+    case failed(String)
+}
+
+struct RunningAppSnapshot: Equatable, Sendable {
+    let pid: Int32
+    let localizedName: String?
+    let bundlePath: String?
+    let isRegular: Bool
+
+    @MainActor
+    init(app: NSRunningApplication) {
+        self.pid = app.processIdentifier
+        self.localizedName = app.localizedName
+        self.bundlePath = app.bundleURL?.path
+        self.isRegular = app.activationPolicy == .regular
+    }
+
+    init(pid: Int32, localizedName: String?, bundlePath: String?, isRegular: Bool) {
+        self.pid = pid
+        self.localizedName = localizedName
+        self.bundlePath = bundlePath
+        self.isRegular = isRegular
+    }
+}
+
 struct ProcessDetail: Equatable, Sendable {
     let pid: Int32
     let name: String
@@ -22,9 +60,304 @@ struct ProcessDetail: Equatable, Sendable {
     let idleWakeups: UInt64?
     let bundleIdentifier: String?
     let appBundlePath: String?
+    let appTarget: ProcessAppTarget?
     let permissionLimited: Bool
     let canTerminate: Bool
     let terminationBlockReason: String?
+
+    init(
+        pid: Int32,
+        name: String,
+        executablePath: String?,
+        revealPath: String?,
+        commandLine: String?,
+        parentPID: Int32?,
+        parentName: String?,
+        userName: String?,
+        architecture: String?,
+        startedAt: Date?,
+        startMicros: Int64?,
+        threadCount: Int32?,
+        cpuTimeSeconds: TimeInterval?,
+        diskReadBytes: UInt64?,
+        diskWriteBytes: UInt64?,
+        energyJoules: Double?,
+        idleWakeups: UInt64?,
+        bundleIdentifier: String?,
+        appBundlePath: String?,
+        appTarget: ProcessAppTarget? = nil,
+        permissionLimited: Bool,
+        canTerminate: Bool,
+        terminationBlockReason: String?
+    ) {
+        self.pid = pid
+        self.name = name
+        self.executablePath = executablePath
+        self.revealPath = revealPath
+        self.commandLine = commandLine
+        self.parentPID = parentPID
+        self.parentName = parentName
+        self.userName = userName
+        self.architecture = architecture
+        self.startedAt = startedAt
+        self.startMicros = startMicros
+        self.threadCount = threadCount
+        self.cpuTimeSeconds = cpuTimeSeconds
+        self.diskReadBytes = diskReadBytes
+        self.diskWriteBytes = diskWriteBytes
+        self.energyJoules = energyJoules
+        self.idleWakeups = idleWakeups
+        self.bundleIdentifier = bundleIdentifier
+        self.appBundlePath = appBundlePath
+        self.appTarget = appTarget
+        self.permissionLimited = permissionLimited
+        self.canTerminate = canTerminate
+        self.terminationBlockReason = terminationBlockReason
+    }
+}
+
+struct ProcessAppLauncher: Sendable {
+    typealias RunningAppByPID = @MainActor @Sendable (Int32) -> RunningAppSnapshot?
+    typealias RunningAppsProvider = @MainActor @Sendable () -> [RunningAppSnapshot]
+    typealias ExecutablePathReader = @Sendable (Int32) -> String?
+    typealias ParentPIDReader = @Sendable (Int32) -> Int32?
+    typealias BundleLaunchableChecker = @Sendable (String) -> (launchable: Bool, displayName: String?)
+    typealias AppActivator = @MainActor @Sendable (Int32) -> Bool
+    typealias BundleOpener = @MainActor @Sendable (String, Int32?) async -> String?
+
+    private static let maxParentDepth = 8
+    private static let nonLaunchableSystemPrefixes = [
+        "/System/Library/PrivateFrameworks/",
+        "/System/Library/Frameworks/",
+        "/System/Library/CoreServices/",
+    ]
+
+    private let currentPID: Int32
+    private let runningAppByPID: RunningAppByPID
+    private let runningAppsProvider: RunningAppsProvider
+    private let executablePathReader: ExecutablePathReader
+    private let parentPIDReader: ParentPIDReader
+    private let bundleLaunchableChecker: BundleLaunchableChecker
+    private let appActivator: AppActivator
+    private let bundleOpener: BundleOpener
+
+    init(
+        currentPID: Int32 = getpid(),
+        runningAppByPID: @escaping RunningAppByPID = { pid in
+            NSRunningApplication(processIdentifier: pid).map(RunningAppSnapshot.init(app:))
+        },
+        runningAppsProvider: @escaping RunningAppsProvider = {
+            NSWorkspace.shared.runningApplications.map(RunningAppSnapshot.init(app:))
+        },
+        executablePathReader: @escaping ExecutablePathReader = ProcessInspector.readExecutablePath(pid:),
+        parentPIDReader: @escaping ParentPIDReader = ProcessInspector.readParentPID(pid:),
+        bundleLaunchableChecker: @escaping BundleLaunchableChecker = ProcessAppLauncher.isLaunchableAppBundle(at:),
+        appActivator: @escaping AppActivator = { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+            let currentApp: NSApplication? = NSApp
+            currentApp?.yieldActivation(to: app)
+            return app.activate(options: [])
+        },
+        bundleOpener: @escaping BundleOpener = { bundlePath, runningPID in
+            if let runningPID, let app = NSRunningApplication(processIdentifier: runningPID) {
+                let currentApp: NSApplication? = NSApp
+                currentApp?.yieldActivation(to: app)
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            do {
+                _ = try await NSWorkspace.shared.openApplication(
+                    at: URL(fileURLWithPath: bundlePath), configuration: config)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+    ) {
+        self.currentPID = currentPID
+        self.runningAppByPID = runningAppByPID
+        self.runningAppsProvider = runningAppsProvider
+        self.executablePathReader = executablePathReader
+        self.parentPIDReader = parentPIDReader
+        self.bundleLaunchableChecker = bundleLaunchableChecker
+        self.appActivator = appActivator
+        self.bundleOpener = bundleOpener
+    }
+
+    static let live = ProcessAppLauncher()
+
+    static func normalizePath(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    static func isTruthyPlistFlag(_ value: Any?) -> Bool {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        if let text = value as? String {
+            let lowered = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lowered == "1" || lowered == "true" || lowered == "yes"
+        }
+        return false
+    }
+
+    static func isLaunchableAppBundle(at path: String) -> (launchable: Bool, displayName: String?) {
+        let normalized = normalizePath(path)
+        guard normalized.hasSuffix(".app") else { return (false, nil) }
+        if nonLaunchableSystemPrefixes.contains(where: { normalized.hasPrefix($0) }) {
+            return (false, nil)
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue else {
+            return (false, nil)
+        }
+        let info = Bundle(path: normalized)?.infoDictionary
+        if isTruthyPlistFlag(info?["LSBackgroundOnly"]) || isTruthyPlistFlag(info?["LSUIElement"]) {
+            return (false, nil)
+        }
+        let displayName =
+            nonEmpty(info?["CFBundleDisplayName"] as? String)
+            ?? nonEmpty(info?["CFBundleName"] as? String)
+            ?? URL(fileURLWithPath: normalized).deletingPathExtension().lastPathComponent
+        return (true, displayName)
+    }
+
+    @MainActor
+    func resolveTarget(
+        pid: Int32,
+        executablePath: String? = nil,
+        appBundlePath: String? = nil
+    ) -> ProcessAppTarget? {
+        guard pid > 1 else { return nil }
+
+        // 1. 进程本身就是带常规窗口的桌面应用。
+        let directApp = runningAppByPID(pid)
+        if let directApp, directApp.isRegular {
+            return makeTarget(from: directApp)
+        }
+
+        // 2. Helper / 渲染子进程位于某 *.app/Contents/... 下，优先匹配正在运行的顶层宿主应用。
+        let candidateBundlePath = resolveCandidateBundlePath(
+            pid: pid, executablePath: executablePath, appBundlePath: appBundlePath, directApp: directApp)
+        if let candidateBundlePath {
+            let normalizedCandidate = Self.normalizePath(candidateBundlePath)
+            if let host = runningAppsProvider().first(where: { app in
+                guard app.isRegular, let appPath = app.bundlePath else { return false }
+                let topPath = InspectorFormat.revealPath(from: appPath)
+                return Self.normalizePath(topPath) == normalizedCandidate
+            }) {
+                return makeTarget(from: host)
+            }
+        }
+
+        // 3. 命令行/工具子进程沿父进程链向上查找最近的常规桌面宿主（如终端或 IDE）。
+        var cursor = pid
+        var visited: Set<Int32> = [pid]
+        for _ in 0..<Self.maxParentDepth {
+            guard let ppid = parentPIDReader(cursor), ppid > 1, visited.insert(ppid).inserted else {
+                break
+            }
+            if let ancestor = runningAppByPID(ppid), ancestor.isRegular {
+                return makeTarget(from: ancestor)
+            }
+            cursor = ppid
+        }
+
+        // 4. 未在运行列表中匹配到时，若属于可独立打开的常规 .app 包则允许通过 Launch Services 打开。
+        if let candidateBundlePath {
+            let check = bundleLaunchableChecker(candidateBundlePath)
+            if check.launchable {
+                let fallback = URL(fileURLWithPath: candidateBundlePath).deletingPathExtension().lastPathComponent
+                return ProcessAppTarget(
+                    name: Self.nonEmpty(check.displayName) ?? fallback,
+                    bundlePath: Self.normalizePath(candidateBundlePath),
+                    runningPID: nil,
+                    isCurrentApp: false
+                )
+            }
+        }
+
+        return nil
+    }
+
+    @MainActor
+    func open(_ target: ProcessAppTarget) async -> ProcessAppOpenResult {
+        if target.isCurrentApp {
+            return .alreadyCurrentApp(target.name)
+        }
+        // 优先走 openApplication(at:) 以触发 reopen（可恢复最小化或已关闭全部窗口的应用）；失败时回退至直接激活。
+        if let bundlePath = target.bundlePath {
+            if let error = await bundleOpener(bundlePath, target.runningPID) {
+                if let pid = target.runningPID, appActivator(pid) {
+                    return .opened(target.name)
+                }
+                return .failed(error)
+            }
+            return .opened(target.name)
+        }
+        if let pid = target.runningPID {
+            return appActivator(pid) ? .opened(target.name) : .failed("无法激活该应用窗口")
+        }
+        return .noAssociatedApp
+    }
+
+    @MainActor
+    func openProcess(
+        pid: Int32,
+        executablePath: String? = nil,
+        appBundlePath: String? = nil
+    ) async -> ProcessAppOpenResult {
+        guard
+            let target = resolveTarget(
+                pid: pid, executablePath: executablePath, appBundlePath: appBundlePath)
+        else {
+            return .noAssociatedApp
+        }
+        return await open(target)
+    }
+
+    private func resolveCandidateBundlePath(
+        pid: Int32,
+        executablePath: String?,
+        appBundlePath: String?,
+        directApp: RunningAppSnapshot?
+    ) -> String? {
+        if let appBundlePath {
+            let revealed = InspectorFormat.revealPath(from: appBundlePath)
+            if revealed.hasSuffix(".app") { return revealed }
+        }
+        if let exe = executablePath ?? executablePathReader(pid) {
+            let revealed = InspectorFormat.revealPath(from: exe)
+            if revealed.hasSuffix(".app") { return revealed }
+        }
+        if let directBundle = directApp?.bundlePath {
+            let revealed = InspectorFormat.revealPath(from: directBundle)
+            if revealed.hasSuffix(".app") { return revealed }
+        }
+        return nil
+    }
+
+    private func makeTarget(from app: RunningAppSnapshot) -> ProcessAppTarget {
+        let normalizedBundle = app.bundlePath.map {
+            Self.normalizePath(InspectorFormat.revealPath(from: $0))
+        }
+        let fallbackName =
+            normalizedBundle.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
+            ?? "PID \(app.pid)"
+        return ProcessAppTarget(
+            name: Self.nonEmpty(app.localizedName) ?? fallbackName,
+            bundlePath: normalizedBundle,
+            runningPID: app.pid,
+            isCurrentApp: app.pid == currentPID
+        )
+    }
+
+    private static func nonEmpty(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 enum ProcessTerminationMode: Equatable, Sendable {
@@ -266,12 +599,7 @@ enum InspectorFormat {
 enum ProcessInspector {
     @MainActor
     static func inspect(pid: Int32, fallbackName: String) -> ProcessDetail {
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-        let executablePath: String? =
-            pathLen > 0
-            ? String(decoding: pathBuf.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            : nil
+        let executablePath = readExecutablePath(pid: pid)
         let revealPath = executablePath.map(InspectorFormat.revealPath(from:))
 
         var bsdInfo = proc_bsdinfo()
@@ -330,6 +658,8 @@ enum ProcessInspector {
         let architecture = detectArchitecture(pid: pid)
         let permissionLimited = executablePath == nil && !rusageOK && !taskOK
         let eligibility = ProcessTerminator.live.eligibility(pid: pid)
+        let appTarget = ProcessAppLauncher.live.resolveTarget(
+            pid: pid, executablePath: executablePath, appBundlePath: appBundlePath)
 
         return ProcessDetail(
             pid: pid,
@@ -351,10 +681,29 @@ enum ProcessInspector {
             idleWakeups: idleWakeups,
             bundleIdentifier: bundleIdentifier,
             appBundlePath: appBundlePath,
+            appTarget: appTarget,
             permissionLimited: permissionLimited,
             canTerminate: eligibility.allowed,
             terminationBlockReason: eligibility.reason
         )
+    }
+
+    static func readExecutablePath(pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        guard pathLen > 0 else { return nil }
+        return String(decoding: pathBuf.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    static func readParentPID(pid: Int32) -> Int32? {
+        guard pid > 1 else { return nil }
+        var bsdInfo = proc_bsdinfo()
+        let ok =
+            proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(MemoryLayout<proc_bsdinfo>.size))
+            == Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard ok, bsdInfo.pbi_ppid > 0 else { return nil }
+        return Int32(bsdInfo.pbi_ppid)
     }
 
     static func readStartMicros(pid: Int32) -> Int64? {

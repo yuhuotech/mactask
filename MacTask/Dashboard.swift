@@ -33,6 +33,7 @@ struct Dashboard: View {
     @State private var hoverRescan = false
     @State private var selectedStorageEntry: StorageEntry?
     @State private var pendingStorageDelete: StorageEntry?
+    @State private var pendingProcessTermination: ProcessTerminationTarget?
     @State private var selectedNetworkPID: Int32?
     @State private var inspectedProcess: ProcessDetail?
     @State private var inspectedStorage: StorageDetail?
@@ -158,6 +159,28 @@ struct Dashboard: View {
             Text(
                 "\(target.size.storageSize) · \(target.path.map { StorageScanEngine.shortDisplayPath($0) } ?? target.subtitle)\n可选择「移入废纸篓」保留撤销余地，或「直接彻底删除」立即释放磁盘空间。"
             )
+        }
+        .alert(
+            "结束进程「\(pendingProcessTermination?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingProcessTermination != nil },
+                set: { if !$0 { pendingProcessTermination = nil } }
+            ),
+            presenting: pendingProcessTermination
+        ) { target in
+            Button("正常退出") {
+                pendingProcessTermination = nil
+                terminateProcess(target, mode: .graceful)
+            }
+            Button("强制结束", role: .destructive) {
+                pendingProcessTermination = nil
+                terminateProcess(target, mode: .force)
+            }
+            Button("取消", role: .cancel) {
+                pendingProcessTermination = nil
+            }
+        } message: { target in
+            Text("PID \(target.pid) · 「正常退出」会请求进程安全保存后退出；若进程无响应，可选择「强制结束」（未保存数据可能丢失）。")
         }
     }
 
@@ -762,7 +785,7 @@ struct Dashboard: View {
         case .cpu, .memory:
             ProcessTable(
                 monitor: monitor, rows: rows, selection: monitor.selection,
-                reveal: monitor.reveal, order: monitor.order
+                reveal: monitor.reveal, order: monitor.order, actions: processRowActions
             )
             .overlay {
                 if let message = snapshot.processError {
@@ -777,7 +800,7 @@ struct Dashboard: View {
             let energyRows = snapshot.filteredEnergy(query: monitor.query, order: monitor.energyOrder)
             EnergyTable(
                 monitor: monitor, rows: energyRows, selection: monitor.selection,
-                reveal: monitor.reveal, order: monitor.energyOrder
+                reveal: monitor.reveal, order: monitor.energyOrder, actions: processRowActions
             )
             .overlay {
                 if let message = snapshot.processError {
@@ -810,7 +833,50 @@ struct Dashboard: View {
                     selectedPID: $selectedNetworkPID,
                     physicalTotalRate: physicalTotal,
                     query: monitor.query,
-                    onLocatePID: { pid in monitor.locate(pid: pid) }
+                    onLocatePID: { pid in monitor.locate(pid: pid) },
+                    onOpenApp: { row in
+                        openProcessApp(pid: row.pid, name: row.name, executablePath: nil, cachedTarget: nil)
+                    },
+                    onRevealInFinder: { row in
+                        let detail = ProcessInspector.inspect(pid: row.pid, fallbackName: row.name)
+                        if let path = detail.revealPath {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        } else {
+                            monitor.notice = "无法获取 \(row.name) 的文件路径"
+                        }
+                    },
+                    onCopyPath: { row in
+                        let detail = ProcessInspector.inspect(pid: row.pid, fallbackName: row.name)
+                        if let path = detail.executablePath {
+                            copyToPasteboard(path, notice: "已复制 \(row.name) 的路径")
+                        } else {
+                            monitor.notice = "无法获取 \(row.name) 的可执行路径"
+                        }
+                    },
+                    onCopyPID: { pid in
+                        copyToPasteboard(String(pid), notice: "已复制 PID \(pid)")
+                    },
+                    onAddToWatchdog: { row in
+                        let detail = ProcessInspector.inspect(pid: row.pid, fallbackName: row.name)
+                        guard detail.canTerminate else {
+                            monitor.notice = detail.terminationBlockReason ?? "无法为该进程创建守护规则"
+                            return
+                        }
+                        watchdogEditor = WatchdogEditorContext(
+                            rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
+                    },
+                    onRequestTerminate: { row in
+                        let detail = ProcessInspector.inspect(pid: row.pid, fallbackName: row.name)
+                        guard detail.canTerminate else {
+                            monitor.notice = detail.terminationBlockReason ?? "无法结束该进程"
+                            return
+                        }
+                        pendingProcessTermination = ProcessTerminationTarget(
+                            pid: detail.pid,
+                            name: detail.name,
+                            expectedStartMicros: row.processID?.start ?? detail.startMicros
+                        )
+                    }
                 )
             } else {
                 ProgressView("正在准备网速监控…")
@@ -859,12 +925,17 @@ struct Dashboard: View {
                         networkRow: nil,
                         virtualTraffic: false,
                         accent: accent,
+                        onOpenApp: { target in
+                            openProcessApp(
+                                pid: detail.pid, name: detail.name,
+                                executablePath: detail.executablePath, cachedTarget: target)
+                        },
                         onLocateProcess: nil,
                         onAddToWatchdog: {
                             watchdogEditor = WatchdogEditorContext(
                                 rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
                         },
-                        onTerminate: { target, mode in terminateProcess(target, mode: mode) },
+                        onRequestTerminate: { target in pendingProcessTermination = target },
                         onClose: { monitor.selection = nil }
                     )
                 }
@@ -909,6 +980,11 @@ struct Dashboard: View {
                         networkRow: netRow,
                         virtualTraffic: isVirtual,
                         accent: accent,
+                        onOpenApp: { target in
+                            openProcessApp(
+                                pid: detail.pid, name: detail.name,
+                                executablePath: detail.executablePath, cachedTarget: target)
+                        },
                         onLocateProcess: {
                             selectedNetworkPID = nil
                             monitor.locate(pid: pid)
@@ -917,7 +993,7 @@ struct Dashboard: View {
                             watchdogEditor = WatchdogEditorContext(
                                 rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
                         },
-                        onTerminate: { target, mode in terminateProcess(target, mode: mode) },
+                        onRequestTerminate: { target in pendingProcessTermination = target },
                         onClose: { selectedNetworkPID = nil }
                     )
                 }
@@ -982,6 +1058,65 @@ struct Dashboard: View {
                 .foregroundStyle(.orange)
                 .transition(.opacity)
         }
+    }
+
+    private var processRowActions: ProcessRowActions {
+        ProcessRowActions(
+            onOpenApp: { row, cachedTarget in
+                openProcessApp(
+                    pid: row.id.pid, name: row.name,
+                    executablePath: row.executablePath, cachedTarget: cachedTarget)
+            },
+            onRevealInFinder: { path in
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            },
+            onCopyPath: { path, name in
+                copyToPasteboard(path, notice: "已复制 \(name) 的路径")
+            },
+            onCopyPID: { pid in
+                copyToPasteboard(String(pid), notice: "已复制 PID \(pid)")
+            },
+            onAddToWatchdog: { detail in
+                watchdogEditor = WatchdogEditorContext(
+                    rule: CPUWatchdogRule.draft(from: detail), isEditing: false)
+            },
+            onRequestTerminate: { target in
+                pendingProcessTermination = target
+            }
+        )
+    }
+
+    private func openProcessApp(
+        pid: Int32,
+        name: String,
+        executablePath: String?,
+        cachedTarget: ProcessAppTarget?
+    ) {
+        Task { @MainActor in
+            let result: ProcessAppOpenResult
+            if let cachedTarget {
+                result = await ProcessAppLauncher.live.open(cachedTarget)
+            } else {
+                result = await ProcessAppLauncher.live.openProcess(
+                    pid: pid, executablePath: executablePath)
+            }
+            switch result {
+            case .opened:
+                monitor.notice = nil
+            case .alreadyCurrentApp(let appName):
+                monitor.notice = "当前已在 \(appName) 窗口中"
+            case .noAssociatedApp:
+                monitor.notice = "\(name) 为后台进程，无对应软件窗口"
+            case .failed(let reason):
+                monitor.notice = "打开 \(name) 失败：\(reason)"
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ text: String, notice: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        monitor.notice = notice
     }
 
     private func terminateProcess(_ target: ProcessTerminationTarget, mode: ProcessTerminationMode) {

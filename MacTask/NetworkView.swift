@@ -7,6 +7,12 @@ struct NetworkView: View {
     let physicalTotalRate: Double?
     let query: String
     let onLocatePID: (Int32) -> Void
+    var onOpenApp: ((ProcessNetworkRow) -> Void)? = nil
+    var onRevealInFinder: ((ProcessNetworkRow) -> Void)? = nil
+    var onCopyPath: ((ProcessNetworkRow) -> Void)? = nil
+    var onCopyPID: ((Int32) -> Void)? = nil
+    var onAddToWatchdog: ((ProcessNetworkRow) -> Void)? = nil
+    var onRequestTerminate: ((ProcessNetworkRow) -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
 
@@ -100,7 +106,13 @@ struct NetworkView: View {
                             onSelect: {
                                 selectedPID = selectedPID == row.pid ? nil : row.pid
                             },
-                            onLocate: { onLocatePID(row.pid) }
+                            onLocate: { onLocatePID(row.pid) },
+                            onOpenApp: onOpenApp.map { handler in { handler(row) } },
+                            onRevealInFinder: onRevealInFinder.map { handler in { handler(row) } },
+                            onCopyPath: onCopyPath.map { handler in { handler(row) } },
+                            onCopyPID: onCopyPID.map { handler in { handler(row.pid) } },
+                            onAddToWatchdog: onAddToWatchdog.map { handler in { handler(row) } },
+                            onRequestTerminate: onRequestTerminate.map { handler in { handler(row) } }
                         )
                     }
                 }
@@ -118,6 +130,12 @@ private struct NetworkProcessRowView: View {
     let virtualTraffic: Bool
     let onSelect: () -> Void
     let onLocate: () -> Void
+    let onOpenApp: (() -> Void)?
+    let onRevealInFinder: (() -> Void)?
+    let onCopyPath: (() -> Void)?
+    let onCopyPID: (() -> Void)?
+    let onAddToWatchdog: (() -> Void)?
+    let onRequestTerminate: (() -> Void)?
 
     @Environment(\.colorScheme) private var scheme
     @State private var hovered = false
@@ -207,6 +225,59 @@ private struct NetworkProcessRowView: View {
         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onTapGesture(count: 2, perform: onLocate)
         .onTapGesture(perform: onSelect)
+        .contextMenu {
+            if let onOpenApp {
+                Button {
+                    onOpenApp()
+                } label: {
+                    Label("打开应用", systemImage: "arrow.up.forward.app")
+                }
+            }
+            Button {
+                onLocate()
+            } label: {
+                Label("定位到进程列表", systemImage: "scope")
+            }
+            if let onRevealInFinder {
+                Button {
+                    onRevealInFinder()
+                } label: {
+                    Label("在访达中显示", systemImage: "arrow.up.forward.square")
+                }
+            }
+            Divider()
+            if let onCopyPath {
+                Button {
+                    onCopyPath()
+                } label: {
+                    Label("复制路径", systemImage: "doc.on.doc")
+                }
+            }
+            if let onCopyPID {
+                Button {
+                    onCopyPID()
+                } label: {
+                    Label("复制 PID（\(row.pid)）", systemImage: "number")
+                }
+            }
+            if onAddToWatchdog != nil || onRequestTerminate != nil {
+                Divider()
+            }
+            if let onAddToWatchdog {
+                Button {
+                    onAddToWatchdog()
+                } label: {
+                    Label("加入 CPU 守护…", systemImage: "shield.lefthalf.filled")
+                }
+            }
+            if let onRequestTerminate {
+                Button(role: .destructive) {
+                    onRequestTerminate()
+                } label: {
+                    Label("结束进程…", systemImage: "xmark.octagon")
+                }
+            }
+        }
         .onHover { hovered = $0 }
         .help("单击查看进程详情，双击在进程列表中定位 \(row.name) · PID \(row.pid)")
     }

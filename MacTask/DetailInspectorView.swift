@@ -7,14 +7,17 @@ struct ProcessDetailDrawer: View {
     let networkRow: ProcessNetworkRow?
     let virtualTraffic: Bool
     let accent: Color
+    var onOpenApp: ((ProcessAppTarget) -> Void)? = nil
     let onLocateProcess: (() -> Void)?
     var onAddToWatchdog: (() -> Void)? = nil
-    let onTerminate: (ProcessTerminationTarget, ProcessTerminationMode) -> Void
+    let onRequestTerminate: (ProcessTerminationTarget) -> Void
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var copiedLabel: String?
-    @State private var pendingTermination: ProcessTerminationTarget?
+    @State private var hoverPID = false
+    @State private var hoverCopyPath = false
+    @State private var hoverRevealFinder = false
 
     var body: some View {
         let downColor = Theme.downloadColor(for: scheme)
@@ -35,13 +38,7 @@ struct ProcessDetailDrawer: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("PID \(detail.pid)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Theme.wellFill(for: scheme), in: Capsule())
+                    pidCopyPill
                     if let arch = detail.architecture {
                         MetricPillBadge(text: arch, accent: accent)
                     }
@@ -53,30 +50,18 @@ struct ProcessDetailDrawer: View {
                 Spacer(minLength: 8)
 
                 HStack(spacing: 5) {
+                    if let appTarget = detail.appTarget, appTarget.canSwitchExternally, let onOpenApp {
+                        let openHint =
+                            appTarget.name.caseInsensitiveCompare(detail.name) == .orderedSame
+                            ? "切换到 \(appTarget.name)"
+                            : "打开所属应用：\(appTarget.name)"
+                        drawerAction("打开应用", symbol: "arrow.up.forward.app", tint: accent) {
+                            onOpenApp(appTarget)
+                        }
+                        .help(openHint)
+                    }
                     if let onLocateProcess {
                         drawerAction("定位进程", symbol: "scope", tint: accent, action: onLocateProcess)
-                    }
-                    if let revealPath = detail.revealPath {
-                        drawerAction("访达", symbol: "arrow.up.forward.square", tint: nil) {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
-                        }
-                        .help("在访达中显示")
-                    }
-                    if let exePath = detail.executablePath {
-                        drawerAction(
-                            copiedLabel == "path" ? "已复制" : "复制路径",
-                            symbol: copiedLabel == "path" ? "checkmark" : "doc.on.doc",
-                            tint: copiedLabel == "path" ? Theme.statusGood(for: scheme) : nil
-                        ) {
-                            copyToPasteboard(exePath, tag: "path")
-                        }
-                    }
-                    drawerAction(
-                        copiedLabel == "pid" ? "已复制" : "复制 PID",
-                        symbol: copiedLabel == "pid" ? "checkmark" : "number",
-                        tint: copiedLabel == "pid" ? Theme.statusGood(for: scheme) : nil
-                    ) {
-                        copyToPasteboard(String(detail.pid), tag: "pid")
                     }
                     if let onAddToWatchdog {
                         drawerAction(
@@ -95,11 +80,13 @@ struct ProcessDetailDrawer: View {
                         symbol: "xmark.octagon.fill",
                         tint: detail.canTerminate ? dangerTint : nil
                     ) {
-                        pendingTermination = ProcessTerminationTarget(
-                            pid: detail.pid,
-                            name: detail.name,
-                            expectedStartMicros: processRow?.id.start ?? networkRow?.processID?.start
-                                ?? detail.startMicros
+                        onRequestTerminate(
+                            ProcessTerminationTarget(
+                                pid: detail.pid,
+                                name: detail.name,
+                                expectedStartMicros: processRow?.id.start ?? networkRow?.processID?.start
+                                    ?? detail.startMicros
+                            )
                         )
                     }
                     .disabled(!detail.canTerminate)
@@ -206,18 +193,39 @@ struct ProcessDetailDrawer: View {
                     Spacer(minLength: 0)
                 }
 
-                if let exePath = detail.executablePath {
+                if let displayPath = detail.executablePath ?? detail.revealPath {
                     HStack(spacing: 5) {
                         Text("路径")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.tertiary)
-                        Text(StorageScanEngine.shortDisplayPath(exePath))
+                        Text(StorageScanEngine.shortDisplayPath(displayPath))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
-                            .help(exePath)
+                            .help(displayPath)
+                        Spacer(minLength: 6)
+                        if let exePath = detail.executablePath {
+                            pathInlineIconButton(
+                                symbol: copiedLabel == "path" ? "checkmark" : "doc.on.doc",
+                                tint: copiedLabel == "path" ? Theme.statusGood(for: scheme) : nil,
+                                hovered: $hoverCopyPath,
+                                help: copiedLabel == "path" ? "已复制路径" : "复制路径"
+                            ) {
+                                copyToPasteboard(exePath, tag: "path")
+                            }
+                        }
+                        if let revealPath = detail.revealPath {
+                            pathInlineIconButton(
+                                symbol: "arrow.up.forward.square",
+                                tint: nil,
+                                hovered: $hoverRevealFinder,
+                                help: "在访达中显示"
+                            ) {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: revealPath)])
+                            }
+                        }
                     }
                 }
                 if let cmd = detail.commandLine, cmd != detail.executablePath {
@@ -239,28 +247,69 @@ struct ProcessDetailDrawer: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .background(Theme.windowCanvas(for: scheme).opacity(scheme == .dark ? 0.65 : 0.72))
-        .alert(
-            "结束进程「\(pendingTermination?.name ?? "")」？",
-            isPresented: Binding(
-                get: { pendingTermination != nil },
-                set: { if !$0 { pendingTermination = nil } }
-            ),
-            presenting: pendingTermination
-        ) { target in
-            Button("正常退出") {
-                pendingTermination = nil
-                onTerminate(target, .graceful)
-            }
-            Button("强制结束", role: .destructive) {
-                pendingTermination = nil
-                onTerminate(target, .force)
-            }
-            Button("取消", role: .cancel) {
-                pendingTermination = nil
-            }
-        } message: { target in
-            Text("PID \(target.pid) · 「正常退出」会请求进程安全保存后退出；若进程无响应，可选择「强制结束」（未保存数据可能丢失）。")
+        .onChange(of: detail.pid) { _, _ in
+            copiedLabel = nil
         }
+    }
+
+    private var pidCopyPill: some View {
+        let copied = copiedLabel == "pid"
+        let goodTint = Theme.statusGood(for: scheme)
+        return Button {
+            copyToPasteboard(String(detail.pid), tag: "pid")
+        } label: {
+            HStack(spacing: 3) {
+                if copied {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                }
+                Text(copied ? "已复制 PID" : "PID \(detail.pid)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(copied ? goodTint : (hoverPID ? .primary : .secondary))
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(
+                copied
+                    ? goodTint.opacity(scheme == .dark ? 0.2 : 0.12)
+                    : (hoverPID ? Theme.hoverFill(for: scheme) : Theme.wellFill(for: scheme)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        hoverPID && !copied ? Theme.subtleSeparator(for: scheme) : .clear,
+                        lineWidth: 0.6
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hoverPID = $0 }
+        .help(copied ? "已复制 PID \(detail.pid)" : "点击复制 PID \(detail.pid)")
+    }
+
+    private func pathInlineIconButton(
+        symbol: String,
+        tint: Color?,
+        hovered: Binding<Bool>,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint ?? (hovered.wrappedValue ? .primary : .secondary))
+                .frame(width: 22, height: 19)
+                .background(
+                    tint.map { $0.opacity(scheme == .dark ? 0.2 : 0.12) }
+                        ?? (hovered.wrappedValue ? Theme.hoverFill(for: scheme) : Theme.wellFill(for: scheme)),
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered.wrappedValue = $0 }
+        .help(help)
     }
 
     private var uptimeText: String {

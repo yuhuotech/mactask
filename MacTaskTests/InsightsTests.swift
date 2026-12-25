@@ -1084,4 +1084,384 @@ struct InsightsTests {
         failingReclaimer.dismissResult()
         #expect(failingReclaimer.state == .idle)
     }
+
+    @MainActor @Test func processAppLauncherResolutionAndOpenFlow() async throws {
+        // 路径标准化与 Info.plist 布尔标识解析。
+        #expect(ProcessAppLauncher.normalizePath("") == "")
+        #expect(ProcessAppLauncher.normalizePath("/Applications/Demo.app/") == "/Applications/Demo.app")
+        #expect(ProcessAppLauncher.isTruthyPlistFlag(true))
+        #expect(!ProcessAppLauncher.isTruthyPlistFlag(false))
+        #expect(ProcessAppLauncher.isTruthyPlistFlag(NSNumber(value: 1)))
+        #expect(!ProcessAppLauncher.isTruthyPlistFlag(NSNumber(value: 0)))
+        #expect(ProcessAppLauncher.isTruthyPlistFlag("YES"))
+        #expect(ProcessAppLauncher.isTruthyPlistFlag("1"))
+        #expect(ProcessAppLauncher.isTruthyPlistFlag("true"))
+        #expect(!ProcessAppLauncher.isTruthyPlistFlag("false"))
+        #expect(!ProcessAppLauncher.isTruthyPlistFlag(nil))
+
+        // 构建临时 .app 目录验证 isLaunchableAppBundle 的全部边界条件。
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("mactask-applaunch-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func makeAppBundle(name: String, plist: [String: Any]?) throws -> String {
+            let appURL = root.appendingPathComponent("\(name).app")
+            let contents = appURL.appendingPathComponent("Contents")
+            try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+            if let plist {
+                let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                try data.write(to: contents.appendingPathComponent("Info.plist"))
+            }
+            return appURL.path
+        }
+
+        let regularApp = try makeAppBundle(
+            name: "DemoEditor", plist: ["CFBundleDisplayName": "演示编辑器", "CFBundleName": "DemoEditor"])
+        let fallbackNameApp = try makeAppBundle(name: "PlainApp", plist: nil)
+        let bgOnlyApp = try makeAppBundle(name: "BgAgent", plist: ["LSBackgroundOnly": true])
+        let uiElementApp = try makeAppBundle(name: "MenuAgent", plist: ["LSUIElement": "1"])
+        let fileNamedApp = root.appendingPathComponent("NotDir.app")
+        try Data("stub".utf8).write(to: fileNamedApp)
+
+        let regularCheck = ProcessAppLauncher.isLaunchableAppBundle(at: regularApp)
+        #expect(regularCheck.launchable && regularCheck.displayName == "演示编辑器")
+        let fallbackCheck = ProcessAppLauncher.isLaunchableAppBundle(at: fallbackNameApp)
+        #expect(fallbackCheck.launchable && fallbackCheck.displayName == "PlainApp")
+        #expect(!ProcessAppLauncher.isLaunchableAppBundle(at: bgOnlyApp).launchable)
+        #expect(!ProcessAppLauncher.isLaunchableAppBundle(at: uiElementApp).launchable)
+        #expect(!ProcessAppLauncher.isLaunchableAppBundle(at: fileNamedApp.path).launchable)
+        #expect(!ProcessAppLauncher.isLaunchableAppBundle(at: "/usr/bin/python3").launchable)
+        #expect(!ProcessAppLauncher.isLaunchableAppBundle(at: "/nonexistent/Missing.app").launchable)
+        #expect(
+            !ProcessAppLauncher.isLaunchableAppBundle(
+                at: "/System/Library/CoreServices/ControlCenter.app"
+            ).launchable)
+        #expect(
+            !ProcessAppLauncher.isLaunchableAppBundle(
+                at: "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Foo.app"
+            ).launchable)
+
+        // 依赖注入测试四级解析策略（自身常规应用 -> Helper 顶层 .app 宿主 -> 父进程链 -> 可启动 .app 包）。
+        let selfApp = RunningAppSnapshot(
+            pid: 100, localizedName: "MacTask", bundlePath: "/Applications/MacTask.app", isRegular: true)
+        let hostApp = RunningAppSnapshot(
+            pid: 200, localizedName: "Antigravity", bundlePath: "/Applications/Antigravity.app", isRegular: true)
+        let terminalApp = RunningAppSnapshot(
+            pid: 300, localizedName: "Terminal", bundlePath: "/System/Applications/Utilities/Terminal.app",
+            isRegular: true)
+        let helperApp = RunningAppSnapshot(
+            pid: 201, localizedName: "Antigravity Helper",
+            bundlePath: "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app",
+            isRegular: false)
+        let helperNoExeApp = RunningAppSnapshot(
+            pid: 203, localizedName: "Antigravity Plugin",
+            bundlePath: "/Applications/Antigravity.app/Contents/PlugIns/Plugin.app",
+            isRegular: false)
+        let unnamedRegular = RunningAppSnapshot(
+            pid: 250, localizedName: "  ", bundlePath: nil, isRegular: true)
+
+        let byPID: [Int32: RunningAppSnapshot] = [
+            100: selfApp, 200: hostApp, 201: helperApp, 203: helperNoExeApp, 250: unnamedRegular, 300: terminalApp,
+        ]
+        let exeByPID: [Int32: String] = [
+            201: "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Helper",
+            202: "/Applications/Antigravity.app/Contents/Frameworks/Renderer.app/Contents/MacOS/Renderer",
+            400: "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+            500: "\(regularApp)/Contents/MacOS/DemoEditor",
+            501: "\(bgOnlyApp)/Contents/MacOS/BgAgent",
+            602: "/usr/bin/python3",
+        ]
+        let parentByPID: [Int32: Int32] = [
+            400: 1,
+            602: 601,
+            601: 300,
+            700: 701,
+            701: 700,  // 自环防护测试
+        ]
+
+        final class OpenRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var openedBundles: [(String, Int32?)] = []
+            var activatedPIDs: [Int32] = []
+            var bundleOpenError: String?
+            var activateSuccess = true
+
+            func openBundle(_ path: String, _ pid: Int32?) -> String? {
+                lock.withLock {
+                    openedBundles.append((path, pid))
+                    return bundleOpenError
+                }
+            }
+
+            func activate(_ pid: Int32) -> Bool {
+                lock.withLock {
+                    activatedPIDs.append(pid)
+                    return activateSuccess
+                }
+            }
+
+            func reset(bundleError: String? = nil, activateOK: Bool = true) {
+                lock.withLock {
+                    openedBundles.removeAll()
+                    activatedPIDs.removeAll()
+                    bundleOpenError = bundleError
+                    activateSuccess = activateOK
+                }
+            }
+        }
+
+        let recorder = OpenRecorder()
+        let launcher = ProcessAppLauncher(
+            currentPID: 100,
+            runningAppByPID: { byPID[$0] },
+            runningAppsProvider: { Array(byPID.values) },
+            executablePathReader: { exeByPID[$0] },
+            parentPIDReader: { parentByPID[$0] },
+            appActivator: { recorder.activate($0) },
+            bundleOpener: { path, pid in recorder.openBundle(path, pid) }
+        )
+
+        #expect(launcher.resolveTarget(pid: 0) == nil)
+        #expect(launcher.resolveTarget(pid: 1) == nil)
+
+        // 第 1 级：自身应用与外部常规应用。
+        let resolvedSelf = try #require(launcher.resolveTarget(pid: 100))
+        #expect(resolvedSelf.isCurrentApp && !resolvedSelf.canSwitchExternally && resolvedSelf.name == "MacTask")
+        let resolvedHost = try #require(launcher.resolveTarget(pid: 200))
+        #expect(
+            resolvedHost.canSwitchExternally && resolvedHost.name == "Antigravity"
+                && resolvedHost.runningPID == 200)
+        let resolvedUnnamed = try #require(launcher.resolveTarget(pid: 250))
+        #expect(resolvedUnnamed.name == "PID 250" && resolvedUnnamed.bundlePath == nil)
+
+        // 第 2 级：Helper 子进程（包含 executablePath、directApp.bundlePath 和显式参数三种来源）匹配顶层宿主。
+        let resolvedHelper = try #require(launcher.resolveTarget(pid: 201))
+        #expect(resolvedHelper.runningPID == 200 && resolvedHelper.name == "Antigravity")
+        let resolvedRenderer = try #require(launcher.resolveTarget(pid: 202))
+        #expect(resolvedRenderer.runningPID == 200 && resolvedRenderer.name == "Antigravity")
+        let resolvedPlugin = try #require(launcher.resolveTarget(pid: 203))
+        #expect(resolvedPlugin.runningPID == 200 && resolvedPlugin.name == "Antigravity")
+        let resolvedByExplicitBundle = try #require(
+            launcher.resolveTarget(pid: 299, appBundlePath: "/Applications/Antigravity.app"))
+        #expect(resolvedByExplicitBundle.runningPID == 200)
+
+        // 第 3 级：终端子进程沿父进程链追溯到 Terminal；循环父链与后台进程安全返回 nil。
+        let resolvedPython = try #require(launcher.resolveTarget(pid: 602))
+        #expect(resolvedPython.runningPID == 300 && resolvedPython.name == "Terminal")
+        #expect(launcher.resolveTarget(pid: 400) == nil)  // mediaanalysisd
+        #expect(launcher.resolveTarget(pid: 700) == nil)  // 循环父链
+
+        // 第 4 级：未在运行列表中的常规 .app 可打开，后台 Agent .app 拒绝打开。
+        let resolvedColdApp = try #require(launcher.resolveTarget(pid: 500))
+        #expect(resolvedColdApp.runningPID == nil && resolvedColdApp.name == "演示编辑器")
+        #expect(launcher.resolveTarget(pid: 501) == nil)
+
+        // open / openProcess 覆盖所有结果分支。
+        #expect(await launcher.open(resolvedSelf) == .alreadyCurrentApp("MacTask"))
+        recorder.reset()
+        #expect(await launcher.open(resolvedHost) == .opened("Antigravity"))
+        #expect(recorder.openedBundles.count == 1 && recorder.activatedPIDs.isEmpty)
+
+        // bundleOpener 失败时若存在 runningPID 则回退到直接激活；两者均失败则显式报错。
+        recorder.reset(bundleError: "Launch failed", activateOK: true)
+        #expect(await launcher.open(resolvedHost) == .opened("Antigravity"))
+        #expect(recorder.activatedPIDs == [200])
+
+        recorder.reset(bundleError: "Launch failed", activateOK: false)
+        #expect(await launcher.open(resolvedHost) == .failed("Launch failed"))
+
+        recorder.reset(bundleError: "Missing bundle", activateOK: true)
+        #expect(await launcher.open(resolvedColdApp) == .failed("Missing bundle"))
+
+        // 仅 runningPID 无 bundlePath。
+        recorder.reset(activateOK: true)
+        #expect(await launcher.open(resolvedUnnamed) == .opened("PID 250"))
+        recorder.reset(activateOK: false)
+        #expect(await launcher.open(resolvedUnnamed) == .failed("无法激活该应用窗口"))
+
+        // 既无 bundlePath 又无 runningPID。
+        let emptyTarget = ProcessAppTarget(name: "Empty", bundlePath: nil, runningPID: nil, isCurrentApp: false)
+        #expect(await launcher.open(emptyTarget) == .noAssociatedApp)
+
+        // openProcess 端到端路由。
+        recorder.reset()
+        #expect(await launcher.openProcess(pid: 400) == .noAssociatedApp)
+        #expect(await launcher.openProcess(pid: 201) == .opened("Antigravity"))
+
+        // 真实系统读接口冒烟验证。
+        #expect(ProcessInspector.readExecutablePath(pid: getpid()) != nil)
+        #expect(ProcessInspector.readExecutablePath(pid: -1) == nil)
+        #expect((ProcessInspector.readParentPID(pid: getpid()) ?? 0) > 0)
+        #expect(ProcessInspector.readParentPID(pid: 1) == nil)
+        #expect(ProcessAppLauncher.live.resolveTarget(pid: 1) == nil)
+        _ = RunningAppSnapshot(app: NSRunningApplication.current)
+    }
+
+    @MainActor @Test func processTableContextMenuAndDoubleClickDispatch() throws {
+        final class StubClickTableView: NSTableView {
+            var stubClickedRow: Int = -1
+            override var clickedRow: Int { stubClickedRow }
+        }
+
+        var openedRows: [Int32] = []
+        var revealedPaths: [String] = []
+        var copiedPaths: [String] = []
+        var copiedPIDs: [Int32] = []
+        var watchdogPIDs: [Int32] = []
+        var terminatedPIDs: [Int32] = []
+
+        let actions = ProcessRowActions(
+            onOpenApp: { row, _ in openedRows.append(row.id.pid) },
+            onRevealInFinder: { revealedPaths.append($0) },
+            onCopyPath: { path, _ in copiedPaths.append(path) },
+            onCopyPID: { copiedPIDs.append($0) },
+            onAddToWatchdog: { watchdogPIDs.append($0.pid) },
+            onRequestTerminate: { terminatedPIDs.append($0.pid) }
+        )
+
+        // 启动一个真实子进程以便测试可守护/可结束的启用态菜单项。
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer {
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+
+        let selfRow = ProcessRow(id: ProcessID(pid: getpid(), start: 1), name: "MacTaskTests", cpu: 1, memory: 100)
+        let childRow = ProcessRow(
+            id: ProcessID(pid: child.processIdentifier, start: 2), name: "sleep", cpu: 0, memory: 100)
+
+        let table = StubClickTableView()
+        let delegate = ProcessTableMenuDelegate()
+        delegate.rowsProvider = { [selfRow, childRow] }
+        delegate.actions = actions
+        delegate.attach(to: table)
+        let menu = try #require(table.menu)
+
+        // 空白处右键不生成菜单项。
+        table.stubClickedRow = -1
+        delegate.menuNeedsUpdate(menu)
+        #expect(menu.items.isEmpty)
+
+        // 自身进程右键：不可加入守护和结束进程，但可复制 PID/路径与定位访达。
+        table.stubClickedRow = 0
+        delegate.menuNeedsUpdate(menu)
+        #expect(!menu.items.isEmpty)
+        let selfTermItem = try #require(menu.items.first { $0.title == "结束进程…" })
+        #expect(!selfTermItem.isEnabled)
+        let copyPIDItem = try #require(menu.items.first { $0.title.contains("复制 PID") })
+        #expect(copyPIDItem.isEnabled)
+        if let action = copyPIDItem.action, let target = copyPIDItem.target as? NSObject {
+            target.perform(action)
+        }
+        #expect(copiedPIDs == [getpid()])
+
+        // 真实子进程右键：所有操作均可用并触发对应回调。
+        table.stubClickedRow = 1
+        delegate.menuNeedsUpdate(menu)
+        for title in ["在访达中显示", "复制路径", "加入 CPU 守护…", "结束进程…"] {
+            let item = try #require(menu.items.first { $0.title == title })
+            #expect(item.isEnabled)
+            if let action = item.action, let target = item.target as? NSObject {
+                target.perform(action)
+            }
+        }
+        #expect(revealedPaths.count == 1)
+        #expect(copiedPaths.count == 1)
+        #expect(watchdogPIDs == [child.processIdentifier])
+        #expect(terminatedPIDs == [child.processIdentifier])
+
+        // 使用自定义 inspector 覆盖全部应用菜单分支：同名常规 App、异名 Helper、自身应用与后台进程。
+        func syntheticDetail(pid: Int32, name: String, target: ProcessAppTarget?) -> ProcessDetail {
+            ProcessDetail(
+                pid: pid, name: name, executablePath: nil, revealPath: nil, commandLine: nil,
+                parentPID: 1, parentName: "launchd", userName: "test", architecture: nil,
+                startedAt: nil, startMicros: nil, threadCount: nil, cpuTimeSeconds: nil,
+                diskReadBytes: nil, diskWriteBytes: nil, energyJoules: nil, idleWakeups: nil,
+                bundleIdentifier: nil, appBundlePath: target?.bundlePath, appTarget: target,
+                permissionLimited: false, canTerminate: false, terminationBlockReason: "受限"
+            )
+        }
+
+        let safariRow = ProcessRow(id: ProcessID(pid: 801, start: 10), name: "Safari", cpu: 2, memory: 200)
+        let helperRow = ProcessRow(
+            id: ProcessID(pid: 802, start: 11), name: "Antigravity Helper", cpu: 3, memory: 300)
+        let macTaskRow = ProcessRow(id: ProcessID(pid: 803, start: 12), name: "MacTask", cpu: 1, memory: 100)
+        let daemonRow = ProcessRow(
+            id: ProcessID(pid: 804, start: 13), name: "mediaanalysisd", cpu: 90, memory: 500)
+        let syntheticDetails: [Int32: ProcessDetail] = [
+            801: syntheticDetail(
+                pid: 801, name: "Safari",
+                target: ProcessAppTarget(
+                    name: "Safari", bundlePath: "/Applications/Safari.app", runningPID: 801, isCurrentApp: false)),
+            802: syntheticDetail(
+                pid: 802, name: "Antigravity Helper",
+                target: ProcessAppTarget(
+                    name: "Antigravity", bundlePath: "/Applications/Antigravity.app", runningPID: 200,
+                    isCurrentApp: false)),
+            803: syntheticDetail(
+                pid: 803, name: "MacTask",
+                target: ProcessAppTarget(
+                    name: "MacTask", bundlePath: "/Applications/MacTask.app", runningPID: 803, isCurrentApp: true)),
+            804: syntheticDetail(pid: 804, name: "mediaanalysisd", target: nil),
+        ]
+
+        delegate.rowsProvider = { [safariRow, helperRow, macTaskRow, daemonRow] }
+        delegate.inspector = { pid, name in
+            syntheticDetails[pid] ?? syntheticDetail(pid: pid, name: name, target: nil)
+        }
+
+        table.stubClickedRow = 0
+        delegate.menuNeedsUpdate(menu)
+        let safariOpenItem = try #require(menu.items.first)
+        #expect(safariOpenItem.title == "打开应用「Safari」" && safariOpenItem.isEnabled)
+        if let action = safariOpenItem.action, let target = safariOpenItem.target as? NSObject {
+            target.perform(action)
+        }
+        #expect(openedRows == [801])
+
+        table.stubClickedRow = 1
+        delegate.menuNeedsUpdate(menu)
+        let helperOpenItem = try #require(menu.items.first)
+        #expect(helperOpenItem.title == "打开所属应用「Antigravity」" && helperOpenItem.isEnabled)
+        if let action = helperOpenItem.action, let target = helperOpenItem.target as? NSObject {
+            target.perform(action)
+        }
+        #expect(openedRows == [801, 802])
+
+        table.stubClickedRow = 2
+        delegate.menuNeedsUpdate(menu)
+        let currentAppItem = try #require(menu.items.first)
+        #expect(currentAppItem.title == "当前已在「MacTask」中" && !currentAppItem.isEnabled)
+
+        table.stubClickedRow = 3
+        delegate.menuNeedsUpdate(menu)
+        let daemonItem = try #require(menu.items.first)
+        #expect(daemonItem.title == "无对应软件窗口（后台进程）" && !daemonItem.isEnabled)
+
+        // ProcessTable 与 EnergyTable 双击仅在有效行触发 onOpenApp，表头/空白区不触发。
+        let monitor = Monitor()
+        defer { monitor.setSleeping(true) }
+
+        openedRows.removeAll()
+        let procCoord = ProcessTable.Coordinator(monitor: monitor, actions: actions)
+        procCoord.rows = [selfRow, childRow]
+        table.stubClickedRow = -1
+        procCoord.handleDoubleClick(table)
+        #expect(openedRows.isEmpty)
+        table.stubClickedRow = 1
+        procCoord.handleDoubleClick(table)
+        #expect(openedRows == [child.processIdentifier])
+
+        let energyCoord = EnergyTable.Coordinator(monitor: monitor, actions: actions)
+        energyCoord.rows = [selfRow, childRow]
+        table.stubClickedRow = 0
+        energyCoord.handleDoubleClick(table)
+        #expect(openedRows == [child.processIdentifier, getpid()])
+    }
 }

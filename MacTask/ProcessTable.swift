@@ -51,14 +51,165 @@ func appIcon(pid: Int32, processID: ProcessID?) -> NSImage? {
     return appIcon(ProcessID(pid: pid, start: 0))
 }
 
+@MainActor
+struct ProcessRowActions {
+    let onOpenApp: (ProcessRow, ProcessAppTarget?) -> Void
+    let onRevealInFinder: (String) -> Void
+    let onCopyPath: (String, String) -> Void
+    let onCopyPID: (Int32) -> Void
+    let onAddToWatchdog: (ProcessDetail) -> Void
+    let onRequestTerminate: (ProcessTerminationTarget) -> Void
+}
+
+@MainActor
+final class ProcessTableMenuDelegate: NSObject, NSMenuDelegate {
+    weak var tableView: NSTableView?
+    var rowsProvider: () -> [ProcessRow] = { [] }
+    var actions: ProcessRowActions?
+    var inspector: @MainActor (Int32, String) -> ProcessDetail = ProcessInspector.inspect(pid:fallbackName:)
+
+    private var activeRow: ProcessRow?
+    private var activeDetail: ProcessDetail?
+
+    func attach(to table: NSTableView) {
+        tableView = table
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        table.menu = menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        activeRow = nil
+        activeDetail = nil
+        guard let table = tableView, actions != nil else { return }
+        let rowIndex = table.clickedRow
+        let rows = rowsProvider()
+        guard rowIndex >= 0, rows.indices.contains(rowIndex) else { return }
+
+        let row = rows[rowIndex]
+        let detail = inspector(row.id.pid, row.name)
+        activeRow = row
+        activeDetail = detail
+
+        // 1. 打开/切换所属软件
+        if let target = detail.appTarget {
+            if target.canSwitchExternally {
+                let title =
+                    target.name.caseInsensitiveCompare(detail.name) == .orderedSame
+                    ? "打开应用「\(target.name)」"
+                    : "打开所属应用「\(target.name)」"
+                menu.addItem(
+                    makeItem(title: title, symbol: "arrow.up.forward.app", action: #selector(handleOpenApp)))
+            } else {
+                let item = makeItem(title: "当前已在「\(target.name)」中", symbol: "arrow.up.forward.app", action: nil)
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+        } else {
+            let item = makeItem(title: "无对应软件窗口（后台进程）", symbol: "arrow.up.forward.app", action: nil)
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+
+        // 2. 在访达中显示
+        let revealItem = makeItem(
+            title: "在访达中显示",
+            symbol: "arrow.up.forward.square",
+            action: detail.revealPath != nil ? #selector(handleRevealInFinder) : nil
+        )
+        revealItem.isEnabled = detail.revealPath != nil
+        menu.addItem(revealItem)
+
+        menu.addItem(.separator())
+
+        // 3. 复制路径与 PID
+        let copyPathItem = makeItem(
+            title: "复制路径",
+            symbol: "doc.on.doc",
+            action: detail.executablePath != nil ? #selector(handleCopyPath) : nil
+        )
+        copyPathItem.isEnabled = detail.executablePath != nil
+        menu.addItem(copyPathItem)
+
+        menu.addItem(makeItem(title: "复制 PID（\(detail.pid)）", symbol: "number", action: #selector(handleCopyPID)))
+
+        menu.addItem(.separator())
+
+        // 4. 加入守护与结束进程
+        let watchdogItem = makeItem(
+            title: "加入 CPU 守护…",
+            symbol: "shield.lefthalf.filled",
+            action: detail.canTerminate ? #selector(handleAddToWatchdog) : nil
+        )
+        watchdogItem.isEnabled = detail.canTerminate
+        watchdogItem.toolTip = detail.terminationBlockReason
+        menu.addItem(watchdogItem)
+
+        let terminateItem = makeItem(
+            title: "结束进程…",
+            symbol: "xmark.octagon",
+            action: detail.canTerminate ? #selector(handleTerminate) : nil
+        )
+        terminateItem.isEnabled = detail.canTerminate
+        terminateItem.toolTip = detail.terminationBlockReason
+        menu.addItem(terminateItem)
+    }
+
+    private func makeItem(title: String, symbol: String, action: Selector?) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = action != nil ? self : nil
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        return item
+    }
+
+    @objc private func handleOpenApp() {
+        guard let row = activeRow, let detail = activeDetail else { return }
+        actions?.onOpenApp(row, detail.appTarget)
+    }
+
+    @objc private func handleRevealInFinder() {
+        guard let path = activeDetail?.revealPath else { return }
+        actions?.onRevealInFinder(path)
+    }
+
+    @objc private func handleCopyPath() {
+        guard let detail = activeDetail, let path = detail.executablePath else { return }
+        actions?.onCopyPath(path, detail.name)
+    }
+
+    @objc private func handleCopyPID() {
+        guard let detail = activeDetail else { return }
+        actions?.onCopyPID(detail.pid)
+    }
+
+    @objc private func handleAddToWatchdog() {
+        guard let detail = activeDetail, detail.canTerminate else { return }
+        actions?.onAddToWatchdog(detail)
+    }
+
+    @objc private func handleTerminate() {
+        guard let row = activeRow, let detail = activeDetail, detail.canTerminate else { return }
+        actions?.onRequestTerminate(
+            ProcessTerminationTarget(
+                pid: detail.pid,
+                name: detail.name,
+                expectedStartMicros: row.id.start
+            )
+        )
+    }
+}
+
 struct ProcessTable: NSViewRepresentable {
     let monitor: Monitor
     let rows: [ProcessRow]
     let selection: ProcessID?
     let reveal: ProcessID?
     let order: ProcessOrder
+    var actions: ProcessRowActions? = nil
 
-    func makeCoordinator() -> Coordinator { Coordinator(monitor: monitor) }
+    func makeCoordinator() -> Coordinator { Coordinator(monitor: monitor, actions: actions) }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -102,6 +253,9 @@ struct ProcessTable: NSViewRepresentable {
         }
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
+        context.coordinator.attachMenu(to: table)
         scroll.documentView = table
         return scroll
     }
@@ -109,6 +263,7 @@ struct ProcessTable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let table = scroll.documentView as? NSTableView else { return }
         let coordinator = context.coordinator
+        coordinator.actions = actions
         coordinator.updating = true
         defer { coordinator.updating = false }
         if table.sortDescriptors.first?.key != order.column.rawValue
@@ -147,10 +302,30 @@ struct ProcessTable: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let monitor: Monitor
+        var actions: ProcessRowActions? {
+            didSet { menuDelegate.actions = actions }
+        }
         var rows: [ProcessRow] = []
         var updating = false
+        private let menuDelegate = ProcessTableMenuDelegate()
 
-        init(monitor: Monitor) { self.monitor = monitor }
+        init(monitor: Monitor, actions: ProcessRowActions?) {
+            self.monitor = monitor
+            self.actions = actions
+            super.init()
+            menuDelegate.actions = actions
+            menuDelegate.rowsProvider = { [weak self] in self?.rows ?? [] }
+        }
+
+        func attachMenu(to table: NSTableView) {
+            menuDelegate.attach(to: table)
+        }
+
+        @objc func handleDoubleClick(_ sender: NSTableView) {
+            let rowIndex = sender.clickedRow
+            guard rowIndex >= 0, rows.indices.contains(rowIndex) else { return }
+            actions?.onOpenApp(rows[rowIndex], nil)
+        }
 
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
